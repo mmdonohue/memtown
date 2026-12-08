@@ -1,0 +1,16 @@
+{
+  "name": "memtown",
+  "version": "0.0.0",
+  "private": true,
+  "description": "MemTown command line: the local catalog, offline.",
+  "bin": {
+    "memtown": "bin/memtown.js"
+  },
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@memtown/catalog": "0.0.0"
+  }
+}

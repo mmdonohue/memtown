@@ -1,0 +1,17 @@
+{
+  "name": "memtown-workspace",
+  "version": "0.0.0",
+  "private": true,
+  "description": "MemTown: an API-first catalog of deliberately published ARK artifacts.",
+  "license": "UNLICENSED",
+  "workspaces": [
+    "packages/catalog",
+    "packages/cli"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test tests/catalog.test.js tests/cli.test.js"
+  }
+}
