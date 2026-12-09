@@ -1,0 +1,16 @@
+{
+  "name": "@memtown/mcp",
+  "version": "0.0.0",
+  "private": true,
+  "description": "MemTown MCP server (stdio): search and retrieve what the local catalog has published.",
+  "bin": {
+    "memtown-mcp": "bin/memtown-mcp.js"
+  },
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@memtown/catalog": "0.0.0"
+  }
+}

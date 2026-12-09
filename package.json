@@ -6,12 +6,13 @@
   "license": "UNLICENSED",
   "workspaces": [
     "packages/catalog",
-    "packages/cli"
+    "packages/cli",
+    "packages/mcp"
   ],
   "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test tests/catalog.test.js tests/publish.test.js tests/cli.test.js"
+    "test": "node --test tests/catalog.test.js tests/publish.test.js tests/cli.test.js tests/mcp.test.js"
   }
 }
