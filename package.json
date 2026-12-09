@@ -7,12 +7,13 @@
   "workspaces": [
     "packages/catalog",
     "packages/cli",
-    "packages/mcp"
+    "packages/mcp",
+    "apps/api"
   ],
   "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test tests/catalog.test.js tests/publish.test.js tests/cli.test.js tests/mcp.test.js"
+    "test": "node --test tests/catalog.test.js tests/publish.test.js tests/cli.test.js tests/mcp.test.js tests/push.test.js tests/api.test.js"
   }
 }

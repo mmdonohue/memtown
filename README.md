@@ -31,6 +31,7 @@ npx memtown show <id>
 | `memtown search <words...>` | Search what is published |
 | `memtown get <id>` | Show a published entry, verified against its hash |
 | `memtown lineage <id>` | List a published entry's versions and what each was derived from |
+| `memtown push` | Send what you've published to a hosted catalog |
 
 Options:
 - `--json`: print machine-readable output. Errors come back as `{ "error": { "code", "status", "message" } }`.
@@ -38,6 +39,7 @@ Options:
 - `--publisher <name>` (publish): the name shown as the publisher. The default is `anonymous`.
 - `--revision <n>` (get): a given revision instead of the latest.
 - `--public` (search, get, lineage): see only what an anonymous visitor sees.
+- `--to <url>` (push): the hosted catalog. `MEMTOWN_REMOTE` does the same. The token comes only from `MEMTOWN_PUSH_TOKEN`, never from arguments, and only travels over https (or plain http to localhost).
 - `MEMTOWN_DEBUG=1`: show ARK's startup messages on stderr.
 
 Exit codes: `0` success, `1` the command failed, `2` it was used wrongly.
@@ -47,6 +49,7 @@ Exit codes: `0` success, `1` the command failed, `2` it was used wrongly.
 ```text
 packages/cli       memtown command: who's calling, and output; no catalog logic
 packages/mcp       memtown-mcp: stdio MCP server; read-only, as a visitor
+apps/api           hosted HTTP API + web page; public reads, owner-token pushes
 packages/catalog   MemTown's actions, declared to ARK and run through its dispatch
         |
         v
@@ -56,7 +59,7 @@ ARK (dependency)   bootstrap, governed dispatch, capabilities, artifacts, ledger
 ~/.memtown/catalog.sqlite
 ```
 
-- **One implementation.** Every operation is a MemTown action (`memtown.init`, `memtown.list`, `memtown.show`, `memtown.publish`, `memtown.withdraw`, `memtown.search`, `memtown.get`, `memtown.lineage`) declared to ARK at bootstrap. Each call goes through ARK's dispatch: the caller's capability is checked, and the call leaves a ledger entry. The CLI and the MCP server only format results. The planned HTTP API will call the same actions.
+- **One implementation.** Every operation is a MemTown action (`memtown.init`, `memtown.list`, `memtown.show`, `memtown.publish`, `memtown.withdraw`, `memtown.search`, `memtown.get`, `memtown.lineage`) declared to ARK at bootstrap. Each call goes through ARK's dispatch: the caller's capability is checked, and the call leaves a ledger entry. The CLI, the MCP server and the HTTP API only format results.
 - **ARK's storage, not a copy of it.** The catalog is an Ark (ARK's container artifact) marked as MemTown's, and its entries are the artifacts it contains. MemTown has no store or ledger of its own.
 - **Who's calling.** The CLI treats the person running it as the owner of their local catalog. That identity comes from the CLI, never from the command's arguments. `--public` can only lower it, to an anonymous visitor. Setting up, reading and publishing from the catalog require the owner.
 - **The catalog's boundary.** `show` and `list` only return the catalog's own entries. Other artifacts in the same ARK database stay hidden, even by id.
@@ -80,6 +83,40 @@ Other clients use the same command, `node …/memtown-mcp.js`, over stdio. Add `
 - **Read-only.** The client is always an anonymous visitor. It sees only what you've published, and connecting gives it no authority. There's no tool to publish, withdraw, or read your private catalog: those stay with your own `memtown` command.
 - **Typed answers.** Each tool declares its input and output schemas. A result comes back as `structuredContent`, with the same JSON as text. Errors come back as `{ "error": { "code", "status", "message" } }` with `isError: true`.
 - **Same code path as the CLI.** Each tool runs the same MemTown action through ARK's dispatch, so it's capability-checked and leaves a ledger entry.
+
+## Hosted catalog
+
+`apps/api` is the hosted side: a public HTTP API and a minimal web page, deployed separately (on Vercel) with ARK's tables in Postgres (Supabase). You keep publishing locally; `memtown push` sends what you published.
+
+| Route | |
+|---|---|
+| `GET /v1/artifacts?q=…&limit=…` | Search (with `q`) or browse what is listed |
+| `GET /v1/artifacts/:id?revision=n` | One published version, verified. `:id` is the hosted id or the local listing id |
+| `GET /v1/artifacts/:id/lineage` | Its versions |
+| `POST /v1/push` | The owner's push, with `Authorization: Bearer <token>` |
+| `GET /v1/health` | |
+
+- **Reads** are public and run as an anonymous visitor. **Pushes** need the owner token. The server only holds its SHA-256, and refuses every push if none is set.
+- **The host checks every push:** it recomputes each version's hash, never changes a revision it already has, and writes nothing if it refuses any part. A withdrawn listing is sent without its content, and the host takes it out of discovery too. Copies already retrieved can't be recalled.
+- **Limits:** a push is at most 1 MB and 100 listings of 100 versions; a search is at most 200 characters. Requests per address are limited per minute (120 reads, 10 pushes, per server instance), with 429 and `Retry-After`.
+- **Caching:** successful reads are cached at the edge for 60 seconds (`s-maxage=60`, then up to 5 minutes stale while refreshing). So a push or withdrawal shows within about a minute. Errors aren't cached.
+
+### Setting it up (owner)
+
+1. **Database.** In the Supabase project, run `db/001_ark_schema.sql` in the SQL editor. It creates the `ark` schema and touches nothing else, and it's safe to run again. Then add `ark` to *Settings → API → Exposed schemas*. Row level security is on with no policies, so the public keys reach nothing; only the service role can.
+2. **Token.** Make one with `openssl rand -hex 32`, keep it as `MEMTOWN_PUSH_TOKEN` on your machine, and give the server only its hash: `printf %s "$MEMTOWN_PUSH_TOKEN" | shasum -a 256`.
+3. **Vercel.** Create a separate project with root directory `apps/api` and Node 20 or later. Set these environment variables:
+   - `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`;
+   - `MEMTOWN_OWNER_TOKEN_SHA256`;
+   - optionally `MEMTOWN_DB_SCHEMA` (default `ark`), `MEMTOWN_READS_PER_MINUTE` and `MEMTOWN_PUSHES_PER_MINUTE`.
+4. **Domain.** Map `memtown.moxilabs.ai` to that project last. ZuZu keeps `moxilabs.ai`.
+
+Run it locally with `MEMTOWN_HOME=/tmp/hosted node apps/api/server.js` (a SQLite catalog), or with the Supabase variables.
+
+### Rollback
+
+- **The web and API:** redeploy the previous Vercel deployment, or remove the domain from the project.
+- **Content:** withdraw locally and push. To empty the hosted catalog completely, `DROP SCHEMA ark CASCADE;` removes everything MemTown added and nothing else.
 
 ## Publishing
 
@@ -109,6 +146,8 @@ The tests run the `memtown` command and the catalog package in separate processe
 - the owner-only capabilities;
 - publishing: what a visitor can and can't retrieve, immutable versions, integrity checks, lineage, withdrawal, and malformed input;
 - the MCP server: the same answers as the CLI, through ARK's ledger; no publishing or private reads; malformed messages and arguments;
+- pushing: hashes recomputed by the host, versions that never change, nothing written by a refused push, withdrawals, lineage pins;
+- the HTTP API: public and private access, the owner token, bounds, rate limits, cache headers and the web page;
 - ARK's ledger entries;
 - the catalog's boundary within the ARK database;
 - the CLI's output and errors.
