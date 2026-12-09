@@ -13,19 +13,21 @@
 // keeps a second store or a second ledger.
 
 const fs = require('node:fs');
+const publishing = require('./publish');
 const os = require('node:os');
 const path = require('node:path');
 
 const CATALOG_KIND = 'memtown.catalog';
 
 // Capabilities MemTown declares to ARK. Ranks follow ARK's scale (100 is an
-// owner). The local catalog is its owner's, to read and to set up. Readers
-// with less authority (an MCP client, the public) come with publishing; ARK's
-// local SQLite mode can't yet run the visibility filter a non-owner read
-// needs (Artifact.query uses .or()).
+// owner). The local catalog is its owner's: to set up, to read, and to
+// publish from. Discovery (search, get, lineage) is open to anyone, guests
+// included, and ARK's visibility rules limit it to what has been published.
 const CAPABILITIES = {
   'memtown.read': { min_rank: 100 },
   'memtown.write': { min_rank: 100 },
+  'memtown.publish': { min_rank: 100 },
+  'memtown.discover': { min_rank: 0, guest: true },
 };
 
 // The entry `memtown init` seeds so a new catalog has something to list.
@@ -37,7 +39,7 @@ const SAMPLE_ENTRY = {
     'This is a sample entry in your local MemTown catalog.',
     '',
     'MemTown lists ARK artifacts. This catalog is local and private:',
-    'nothing in it is shared until a later version adds explicit publishing.',
+    'nothing in it is shared until you publish it with `memtown publish <id>`.',
   ].join('\n'),
   metadata: { memtown: { sample: true } },
 };
@@ -77,10 +79,18 @@ const entrySummary = a => ({
 
 const catalogSummary = c => ({ id: c.id, title: c.title, created_at: c.created_at });
 
+// One of the catalog's entries, in full. Any other id is "not found".
+async function requireEntry(dispatch, ctx, id) {
+  const catalog = await requireCatalog(dispatch, ctx);
+  if (!(await members(dispatch, ctx, catalog)).some(a => a.id === id)) {
+    throw fail(404, 'NOT_FOUND', `No catalog entry with id ${id}.`);
+  }
+  const { artifact } = await call(dispatch, ctx, 'artifact.get', { artifact_id: id });
+  return { catalog, entry: artifact };
+}
+
 // The actions, as ARK's bootstrap takes them. dispatch is ARK's, bound in
-// open() once the runtime exists. Names are two-part (domain.verb): that is
-// how ARK resolves an action's capability, and a longer name is never granted
-// one.
+// open() once the runtime exists.
 function actions(dispatch) {
   return {
     // Set up the catalog once; later runs change nothing. The sample entry is
@@ -122,14 +132,12 @@ function actions(dispatch) {
       async handler(ctx, payload = {}) {
         const id = typeof payload.id === 'string' ? payload.id.trim() : '';
         if (!id) throw fail(400, 'ID_REQUIRED', 'Give the id of a catalog entry.');
-        const catalog = await requireCatalog(dispatch, ctx);
-        if (!(await members(dispatch, ctx, catalog)).some(a => a.id === id)) {
-          throw fail(404, 'NOT_FOUND', `No catalog entry with id ${id}.`);
-        }
-        const { artifact } = await call(dispatch, ctx, 'artifact.get', { artifact_id: id });
+        const { entry: artifact } = await requireEntry(dispatch, ctx, id);
         return { data: { entry: { ...entrySummary(artifact), body: artifact.body ?? null, metadata: artifact.metadata || {} } } };
       },
     },
+
+    ...publishing.actions(dispatch, { requireEntry: (ctx, id) => requireEntry(dispatch, ctx, id) }),
   };
 }
 
@@ -168,10 +176,15 @@ async function open({ home = defaultHome(), log = (...args) => console.error(...
     init: ctx => run('memtown.init', {}, ctx),
     list: ctx => run('memtown.list', {}, ctx),
     show: (ctx, id) => run('memtown.show', { id }, ctx),
+    publish: (ctx, id, options = {}) => run('memtown.publish', { id, ...options }, ctx),
+    withdraw: (ctx, id) => run('memtown.withdraw', { id }, ctx),
+    search: (ctx, query) => run('memtown.search', { query }, ctx),
+    get: (ctx, id, options = {}) => run('memtown.get', { id, ...options }, ctx),
+    lineage: (ctx, id) => run('memtown.lineage', { id }, ctx),
     // The action's ledger entry, for audits and tests.
     dispatch: (input, ctx) => ark.dispatch(input, ctx),
   };
   return opened;
 }
 
-module.exports = { open, defaultHome, CAPABILITIES, CATALOG_KIND, SAMPLE_ENTRY };
+module.exports = { open, defaultHome, CAPABILITIES, CATALOG_KIND, SAMPLE_ENTRY, hashOf: publishing.hashOf };

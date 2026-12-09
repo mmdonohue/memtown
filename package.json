@@ -12,6 +12,6 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test tests/catalog.test.js tests/cli.test.js"
+    "test": "node --test tests/catalog.test.js tests/publish.test.js tests/cli.test.js"
   }
 }

@@ -86,7 +86,9 @@ test('errors: unknown id, bad commands', (t) => {
   assert.equal(missing.json().error.code, 'NOT_FOUND');
   assert.equal(memtown(home, 'show', 'no-such-id').err, 'memtown: No catalog entry with id no-such-id.\n');
 
-  for (const args of [[], ['bogus'], ['catalog'], ['catalog', 'list', 'extra'], ['show'], ['show', 'a', 'b'], ['init', '--nope'], ['init', '--home']]) {
+  for (const args of [[], ['bogus'], ['catalog'], ['catalog', 'list', 'extra'], ['show'], ['show', 'a', 'b'], ['init', '--nope'], ['init', '--home'],
+    ['publish'], ['search'], ['get', 'a', 'b'], ['lineage'], ['publish', 'x', '--public'], ['show', 'x', '--public'],
+    ['get', 'x', '--publisher', 'p'], ['publish', 'x', '--revision', '1'], ['get', 'x', '--revision']]) {
     const r = memtown(home, ...args);
     assert.equal(r.code, 2, `memtown ${args.join(' ')}`);
     assert.match(r.err, /Usage: memtown/);
@@ -101,4 +103,34 @@ test('--home picks the catalog folder over MEMTOWN_HOME', (t) => {
   assert.equal(memtown(home, 'init', '--home', other).code, 0);
   assert.ok(fs.existsSync(path.join(other, 'catalog.sqlite')));
   assert.ok(!fs.existsSync(path.join(home, 'catalog.sqlite')));
+});
+
+test('publish, then a visitor finds, gets and traces it; withdraw takes it back', (t) => {
+  const home = tempHome(t);
+  const { sample } = memtown(home, 'init', '--json').json();
+
+  const pub = memtown(home, 'publish', sample.id, '--publisher', 'Test Publisher');
+  assert.equal(pub.code, 0, pub.err);
+  assert.match(pub.out, /^Published revision 1 of Welcome to MemTown\.\n {2}listing {2}\S+\n {2}hash {5}sha256:[0-9a-f]{64}\n$/);
+  assert.match(memtown(home, 'publish', sample.id).out, /^Unchanged since revision 1/);
+
+  const found = memtown(home, 'search', 'sample', 'entry', '--public', '--json');
+  assert.equal(found.code, 0, found.err);
+  const [listing] = found.json().results;
+  assert.equal(listing.title, 'Welcome to MemTown');
+
+  const got = memtown(home, 'get', listing.id, '--public', '--revision', '1', '--json');
+  assert.equal(got.code, 0, got.err);
+  assert.equal(got.json().version.verified, true);
+  assert.equal(got.json().version.publisher, 'Test Publisher');
+  assert.match(memtown(home, 'get', listing.id, '--public').out, /\(verified\)/);
+  assert.match(memtown(home, 'lineage', listing.id, '--public').out, /^Welcome to MemTown\n {2}r1 {2}\S+ {2}sha256:/);
+
+  const w = memtown(home, 'withdraw', sample.id);
+  assert.equal(w.code, 0, w.err);
+  assert.match(w.out, /not recalled/);
+  const gone = memtown(home, 'get', listing.id, '--public', '--json');
+  assert.equal(gone.code, 1);
+  assert.equal(gone.json().error.code, 'NOT_FOUND');
+  assert.equal(memtown(home, 'search', 'sample', '--public').out, 'Nothing published matches "sample".\n');
 });
