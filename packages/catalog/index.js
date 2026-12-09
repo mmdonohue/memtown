@@ -4,8 +4,8 @@
 //
 // Every operation is a MemTown action, declared to ARK at bootstrap and run
 // through ARK's governed dispatch: its capability is checked against the
-// caller's rank, and each call leaves a ledger entry. The CLI (and later the
-// MCP server and HTTP API) only resolve who is calling and format results;
+// caller's rank, and each call leaves a ledger entry. The CLI, the MCP server
+// (and later the HTTP API) only resolve who is calling and format results;
 // none of them holds catalog logic or touches storage.
 //
 // Storage is ARK's. The catalog is an Ark (ARK's container artifact) marked
