@@ -79,7 +79,17 @@ async function listingFor(dispatch, ctx, entryId) {
   return artifacts[0] || null;
 }
 
-// A listing by id. Anything else, or one the caller can't see, is not found.
+// A hosted listing by the id it has in the catalog it was pushed from.
+async function listingByOrigin(dispatch, ctx, originId) {
+  const { artifacts = [] } = await call(dispatch, ctx, 'artifact.search', {
+    artifact_type: LISTING, context: { memtown_origin: originId }, limit: 2,
+  });
+  return artifacts[0] || null;
+}
+
+// A listing by id, or on a hosted catalog by its original id too, so the
+// same id works locally and hosted. Anything else, or one the caller can't
+// see, is not found.
 async function getListing(dispatch, ctx, id) {
   let listing;
   try {
@@ -87,6 +97,10 @@ async function getListing(dispatch, ctx, id) {
   } catch (err) {
     if (err.status === 404) listing = null;
     else throw err;
+  }
+  if (!listing || listing.artifact_type !== LISTING) {
+    const byOrigin = await listingByOrigin(dispatch, ctx, id);
+    if (byOrigin) ({ artifact: listing } = await call(dispatch, ctx, 'artifact.get', { artifact_id: byOrigin.id }));
   }
   if (!listing || listing.artifact_type !== LISTING || listing.inactive) {
     throw fail(404, 'NOT_FOUND', `No published entry with id ${id}.`);
@@ -123,6 +137,7 @@ function versionView(listing, { row, meta }) {
 
 const listingView = l => ({
   id: l.id,
+  origin_id: l.context?.memtown_origin || null,
   title: l.title,
   summary: l.summary ?? null,
   entry_type: listingMeta(l).entry_type,
@@ -279,6 +294,17 @@ function actions(dispatch, { requireEntry }) {
       },
     },
 
+    // What is listed, most recently changed first.
+    'memtown.browse': {
+      capability: 'memtown.discover',
+      async handler(ctx, payload = {}) {
+        const limit = payload.limit == null ? 50 : Number(payload.limit);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw fail(400, 'INVALID_LIMIT', 'A limit is a whole number from 1 to 100.');
+        const { artifacts = [] } = await call(dispatch, ctx, 'artifact.search', { artifact_type: LISTING, limit: 100 });
+        return { data: { results: artifacts.filter(isListed).slice(0, limit).map(listingView) } };
+      },
+    },
+
     // Every version of a listing, newest first, with what each superseded,
     // what it was derived from, and whether it still verifies.
     'memtown.lineage': {
@@ -295,4 +321,4 @@ function actions(dispatch, { requireEntry }) {
   };
 }
 
-module.exports = { actions, hashOf, representation, LISTING, VERSION };
+module.exports = { actions, hashOf, representation, getListing, versionsOf, listingByOrigin, listingMeta, isListed, listingView, versionView, idArg, fail, call, LISTING, VERSION };

@@ -5,7 +5,7 @@
 // Every operation is a MemTown action, declared to ARK at bootstrap and run
 // through ARK's governed dispatch: its capability is checked against the
 // caller's rank, and each call leaves a ledger entry. The CLI, the MCP server
-// (and later the HTTP API) only resolve who is calling and format results;
+// and the HTTP API only resolve who is calling and format results;
 // none of them holds catalog logic or touches storage.
 //
 // Storage is ARK's. The catalog is an Ark (ARK's container artifact) marked
@@ -14,6 +14,7 @@
 
 const fs = require('node:fs');
 const publishing = require('./publish');
+const pushing = require('./push');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -138,6 +139,7 @@ function actions(dispatch) {
     },
 
     ...publishing.actions(dispatch, { requireEntry: (ctx, id) => requireEntry(dispatch, ctx, id) }),
+    ...pushing.actions(dispatch, { requireCatalog: ctx => requireCatalog(dispatch, ctx) }),
   };
 }
 
@@ -146,24 +148,26 @@ function defaultHome() {
   return process.env.MEMTOWN_HOME || path.join(os.homedir(), '.memtown');
 }
 
-// Start ARK on the catalog in `home` and register MemTown's actions. ARK runs
-// one runtime per process, so a process opens one catalog. `log` receives
-// ARK's startup messages, which are diagnostics, not a command's output.
+// Start ARK on a catalog and register MemTown's actions: the local SQLite
+// catalog in `home`, or, given a Supabase `client` (hosted), ARK's Postgres
+// adapter over it. ARK runs one runtime per process, so a process opens one
+// catalog. `log` receives ARK's startup messages, which are diagnostics, not
+// a command's output.
 let opened = null;
-async function open({ home = defaultHome(), log = (...args) => console.error(...args) } = {}) {
-  home = path.resolve(home);
+async function open({ home = defaultHome(), client = null, log = (...args) => console.error(...args) } = {}) {
+  home = client ? 'hosted' : path.resolve(home);
   if (opened) {
     if (opened.home !== home) throw new Error(`This process already opened the catalog at ${opened.home}`);
     return opened;
   }
-  fs.mkdirSync(home, { recursive: true });
+  if (!client) fs.mkdirSync(home, { recursive: true });
   const saved = { log: console.log, warn: console.warn, info: console.info };
   console.log = console.warn = console.info = log;
   let ark;
   try {
     ark = require('ark');
     await ark.bootstrap({
-      db: { driver: 'sqlite', path: path.join(home, 'catalog.sqlite') },
+      db: client ? { client } : { driver: 'sqlite', path: path.join(home, 'catalog.sqlite') },
       capabilities: CAPABILITIES,
       actions: actions(ark.dispatch),
     });
@@ -181,6 +185,9 @@ async function open({ home = defaultHome(), log = (...args) => console.error(...
     search: (ctx, query) => run('memtown.search', { query }, ctx),
     get: (ctx, id, options = {}) => run('memtown.get', { id, ...options }, ctx),
     lineage: (ctx, id) => run('memtown.lineage', { id }, ctx),
+    browse: (ctx, options = {}) => run('memtown.browse', options, ctx),
+    export: ctx => run('memtown.export', {}, ctx),
+    ingest: (ctx, pkg) => run('memtown.ingest', pkg, ctx),
     // The action's ledger entry, for audits and tests.
     dispatch: (input, ctx) => ark.dispatch(input, ctx),
   };

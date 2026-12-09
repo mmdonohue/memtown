@@ -22,6 +22,7 @@ Commands:
   search <words...>      search what is published
   get <id>               show a published entry, verified against its hash
   lineage <id>           list a published entry's versions
+  push                   send what you've published to a hosted catalog
 
 Options:
   --json                 print machine-readable JSON
@@ -29,6 +30,9 @@ Options:
   --publisher <name>     publish: the name shown as publisher (default: anonymous)
   --revision <n>         get: a given revision instead of the latest
   --public               search, get, lineage: see only what a visitor sees
+  --to <url>             push: the hosted catalog (default: $MEMTOWN_REMOTE)
+
+The push token is read from $MEMTOWN_PUSH_TOKEN, never from arguments.
   -h, --help             show this help
   -v, --version          show the version`;
 
@@ -67,6 +71,8 @@ function parse(argv) {
     else if (a === '--publisher') args.publisher = value(i++, '--publisher', 'a name');
     else if (a.startsWith('--publisher=')) args.publisher = a.slice('--publisher='.length);
     else if (a === '--revision') args.revision = value(i++, '--revision', 'a number');
+    else if (a === '--to') args.to = value(i++, '--to', 'a URL');
+    else if (a.startsWith('--to=')) args.to = a.slice('--to='.length);
     else if (a.startsWith('--revision=')) args.revision = a.slice('--revision='.length);
     else if (a === '-h' || a === '--help') args.help = true;
     else if (a === '-v' || a === '--version') args.version = true;
@@ -87,6 +93,7 @@ function command(words, args) {
   const [first, second, ...rest] = words;
   let cmd;
   if (first === 'init' && words.length === 1) cmd = { op: 'init' };
+  else if (first === 'push' && words.length === 1) cmd = { op: 'push' };
   else if (first === 'catalog' && second === 'list' && rest.length === 0) cmd = { op: 'list' };
   else if (ONE_ID.includes(first)) {
     if (words.length !== 2) throw usage(`${first} takes one id: memtown ${first} <id>`);
@@ -98,6 +105,7 @@ function command(words, args) {
   if (args.public && !DISCOVERY.includes(cmd.op)) throw usage('--public goes with search, get or lineage');
   if (args.publisher != null && cmd.op !== 'publish') throw usage('--publisher goes with publish');
   if (args.revision != null && cmd.op !== 'get') throw usage('--revision goes with get');
+  if (args.to != null && cmd.op !== 'push') throw usage('--to goes with push');
   return cmd;
 }
 
@@ -111,7 +119,36 @@ function run(catalog, ctx, cmd, args) {
     case 'search': return catalog.search(ctx, cmd.query);
     case 'get': return catalog.get(ctx, cmd.id, args.revision != null ? { revision: args.revision } : {});
     case 'lineage': return catalog.lineage(ctx, cmd.id);
+    case 'push': return push(catalog, ctx, args);
   }
+}
+
+// Export what the owner published and send it to the hosted catalog. The
+// token travels only over HTTPS (plain HTTP only to this machine).
+async function push(catalog, ctx, args) {
+  const fail = (code, message) => Object.assign(new Error(message), { code, status: 400 });
+  const to = args.to || process.env.MEMTOWN_REMOTE;
+  if (!to) throw fail('NO_REMOTE', 'Give the hosted catalog with --to <url> or $MEMTOWN_REMOTE.');
+  let url;
+  try { url = new URL('/v1/push', to); } catch { throw fail('BAD_REMOTE', `${to} is not a URL.`); }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) throw fail('INSECURE_REMOTE', 'Push only over https (plain http only to localhost).');
+  const token = process.env.MEMTOWN_PUSH_TOKEN;
+  if (!token) throw fail('NO_TOKEN', 'Set $MEMTOWN_PUSH_TOKEN to the owner token.');
+
+  const pkg = await catalog.export(ctx);
+  let res;
+  try {
+    res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(pkg) });
+  } catch (err) {
+    throw Object.assign(new Error(`Could not reach ${url.origin}: ${err.cause?.code || err.message}`), { code: 'UNREACHABLE', status: 502 });
+  }
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    const e = body?.error || {};
+    throw Object.assign(new Error(`${url.origin} refused the push: ${e.message || res.status}`), { code: e.code || 'PUSH_FAILED', status: res.status });
+  }
+  return { remote: url.origin, ...body };
 }
 
 const print = (json, value, text) => process.stdout.write(json ? `${JSON.stringify(value, null, 2)}\n` : `${text}\n`);
@@ -130,6 +167,11 @@ function render(op, data, home) {
     const v = data.version;
     const how = data.created ? `Published revision ${v.revision}` : data.relisted ? `Listed again at revision ${v.revision}` : `Unchanged since revision ${v.revision}`;
     return [`${how} of ${v.title}.`, `  listing  ${data.listing.id}`, `  hash     ${v.content_hash}`].join('\n');
+  }
+  if (op === 'push') {
+    if (!data.listings.length) return `Nothing published to push to ${data.remote}.`;
+    return [`Pushed to ${data.remote}: ${data.created_versions} new version(s), ${data.unchanged_versions} unchanged.`,
+      ...data.listings.map(l => `  ${l.id}  ${l.listed ? 'listed' : 'withdrawn'}`)].join('\n');
   }
   if (op === 'withdraw') {
     return `${data.withdrawn ? 'Withdrew' : 'Already withdrawn:'} ${data.listing.title} (${data.listing.id}).\n${data.note}`;

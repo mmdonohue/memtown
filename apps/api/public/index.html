@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MemTown</title>
+<meta name="description" content="A catalog of ARK artifacts their owners chose to publish.">
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --line: #e2e2dc;
+    --accent: #2f6f5e; --accent-text: #ffffff; --ok: #2f6f5e; --bad: #b3261e;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #141413; --panel: #1d1d1b; --text: #ecece8; --muted: #a3a39c; --line: #33332f;
+      --accent: #6fc2a8; --accent-text: #0f1f1a; --ok: #6fc2a8; --bad: #f2867f;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #141413; --panel: #1d1d1b; --text: #ecece8; --muted: #a3a39c; --line: #33332f;
+    --accent: #6fc2a8; --accent-text: #0f1f1a; --ok: #6fc2a8; --bad: #f2867f;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 16px 64px; }
+  header h1 { margin: 0; font-size: 28px; letter-spacing: -0.01em; }
+  header p { margin: 4px 0 24px; color: var(--muted); }
+  form { display: flex; gap: 8px; margin-bottom: 24px; }
+  input[type=search] { flex: 1; min-width: 0; padding: 10px 12px; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  button { padding: 10px 16px; font: inherit; font-weight: 600; color: var(--accent-text); background: var(--accent); border: 0; border-radius: 8px; cursor: pointer; }
+  .link { background: none; color: var(--accent); padding: 0; font-weight: 600; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li.result { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; cursor: pointer; }
+  li.result:hover, li.result:focus { border-color: var(--accent); outline: none; }
+  .title { font-weight: 600; }
+  .meta { color: var(--muted); font-size: 14px; }
+  .hash { font-family: var(--mono); font-size: 12px; word-break: break-all; color: var(--muted); }
+  article { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; }
+  article h2 { margin: 0 0 4px; font-size: 22px; }
+  .body { white-space: pre-wrap; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .verified { color: var(--ok); font-weight: 600; }
+  .failed { color: var(--bad); font-weight: 600; }
+  .revisions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .revisions button { background: none; color: var(--text); border: 1px solid var(--line); padding: 4px 10px; font-size: 14px; font-weight: 500; }
+  .revisions button[aria-current="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .status { color: var(--muted); }
+  .error { color: var(--bad); }
+  footer { margin-top: 40px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>MemTown</h1>
+    <p>ARK artifacts their owners chose to publish. Every version is checked against its hash before it's shown.</p>
+  </header>
+  <form id="search" role="search">
+    <input type="search" id="q" name="q" placeholder="Search what's published" aria-label="Search" maxlength="200">
+    <button type="submit">Search</button>
+  </form>
+  <div id="view" aria-live="polite"></div>
+  <footer>Withdrawn entries leave this catalog, but copies already retrieved can't be recalled.</footer>
+</main>
+<script>
+  const view = document.getElementById('view');
+  const el = (tag, props = {}, ...children) => {
+    const n = document.createElement(tag);
+    Object.entries(props).forEach(([k, v]) => (k === 'class' ? (n.className = v) : k.startsWith('on') ? n.addEventListener(k.slice(2), v) : n.setAttribute(k, v)));
+    children.flat().forEach(c => n.append(c instanceof Node ? c : document.createTextNode(String(c ?? ''))));
+    return n;
+  };
+  const show = (...nodes) => view.replaceChildren(...nodes);
+
+  async function api(path) {
+    const res = await fetch(`/v1/${path}`, { headers: { Accept: 'application/json' } });
+    const data = await res.json().catch(() => ({ error: { message: 'Unexpected response.' } }));
+    if (!res.ok) throw new Error(data.error?.message || `Request failed (${res.status}).`);
+    return data;
+  }
+
+  function results(list, empty) {
+    if (!list.length) return show(el('p', { class: 'status' }, empty));
+    show(el('ul', {}, list.map(r => el('li', {
+      class: 'result', tabindex: '0', role: 'link',
+      onclick: () => go(`#/a/${encodeURIComponent(r.id)}`),
+      onkeydown: e => { if (e.key === 'Enter') go(`#/a/${encodeURIComponent(r.id)}`); },
+    }, el('div', { class: 'title' }, r.title || 'Untitled'),
+       el('div', { class: 'meta' }, `${r.entry_type} · revision ${r.latest_revision}`),
+       r.summary ? el('div', {}, r.summary) : ''))));
+  }
+
+  async function entry(id, revision) {
+    show(el('p', { class: 'status' }, 'Loading…'));
+    const [got, lineage] = await Promise.all([
+      api(`artifacts/${encodeURIComponent(id)}${revision ? `?revision=${revision}` : ''}`),
+      api(`artifacts/${encodeURIComponent(id)}/lineage`),
+    ]);
+    const v = got.version;
+    show(
+      el('p', {}, el('button', { class: 'link', onclick: () => history.length > 1 ? history.back() : go('#/') }, '← Back')),
+      el('article', {},
+        el('h2', {}, v.title || 'Untitled'),
+        el('div', { class: 'meta' }, `${v.entry_type} · revision ${v.revision} · published ${new Date(v.published_at).toLocaleString()} by ${v.publisher}`),
+        el('div', {}, el('span', { class: v.verified ? 'verified' : 'failed' }, v.verified ? 'Verified' : 'Does not verify'), ' ', el('span', { class: 'hash' }, v.content_hash)),
+        v.summary ? el('p', {}, v.summary) : '',
+        v.derived_from.length ? el('div', { class: 'meta' }, 'Derived from ', v.derived_from.map((d, i) => [i ? ', ' : '', el('button', { class: 'link', onclick: () => go(`#/a/${encodeURIComponent(d.listing_id)}/${d.revision}`) }, `revision ${d.revision}`)])) : '',
+        el('div', { class: 'revisions', 'aria-label': 'Revisions' }, lineage.versions.map(x => el('button', {
+          'aria-current': String(x.revision === v.revision),
+          title: x.verified ? x.content_hash : 'Does not verify',
+          onclick: () => go(`#/a/${encodeURIComponent(id)}/${x.revision}`),
+        }, `r${x.revision}${x.verified ? '' : ' ⚠'}`))),
+        v.body ? el('div', { class: 'body' }, v.body) : ''));
+  }
+
+  function go(hash) { location.hash = hash; }
+
+  async function route() {
+    const [, kind, id, revision] = location.hash.split('/').map(decodeURIComponent);
+    const q = new URLSearchParams(location.hash.split('?')[1] || '').get('q');
+    try {
+      if (kind === 'a' && id) return await entry(id, revision && /^\d+$/.test(revision) ? revision : null);
+      if (q) {
+        document.getElementById('q').value = q;
+        show(el('p', { class: 'status' }, 'Searching…'));
+        return results((await api(`artifacts?q=${encodeURIComponent(q)}`)).results, `Nothing published matches "${q}".`);
+      }
+      show(el('p', { class: 'status' }, 'Loading…'));
+      results((await api('artifacts')).results, 'Nothing has been published yet.');
+    } catch (err) {
+      show(el('p', { class: 'error' }, err.message));
+    }
+  }
+
+  document.getElementById('search').addEventListener('submit', e => {
+    e.preventDefault();
+    const q = document.getElementById('q').value.trim();
+    go(q ? `#/search?q=${encodeURIComponent(q)}` : '#/');
+  });
+  addEventListener('hashchange', route);
+  route();
+</script>
+</body>
+</html>
