@@ -1,0 +1,14 @@
+{
+  "name": "@memtown/catalog",
+  "version": "0.0.0",
+  "private": true,
+  "description": "MemTown's catalog domain: actions registered with ARK and run through its governed dispatch.",
+  "main": "index.js",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ark": "git+https://github.com/mmdonohue/ark.git#e267fc68368f4dc82732b53dbab745459399bf6b"
+  }
+}
