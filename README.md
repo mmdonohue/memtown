@@ -105,7 +105,7 @@ Other clients use the same command, `node …/memtown-mcp.js`, over stdio. Add `
 
 1. **Database.** In the Supabase project, run `db/001_ark_schema.sql` in the SQL editor. It creates the `ark` schema and touches nothing else, and it's safe to run again. Then add `ark` to *Settings → API → Exposed schemas*. Row level security is on with no policies, so the public keys reach nothing; only the service role can.
 2. **Token.** Make one with `openssl rand -hex 32`, keep it as `MEMTOWN_PUSH_TOKEN` on your machine, and give the server only its hash: `printf %s "$MEMTOWN_PUSH_TOKEN" | shasum -a 256`.
-3. **Vercel.** Create a separate project with root directory `apps/api` and Node 20 or later. Set these environment variables:
+3. **Vercel.** Create a separate project with root directory `apps/api`. Node is pinned to 22.x in `apps/api/package.json`, because ARK's `better-sqlite3` has no prebuilt binary for Node 24 and fails to compile there. Set these environment variables:
    - `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`;
    - `MEMTOWN_OWNER_TOKEN_SHA256`;
    - optionally `MEMTOWN_DB_SCHEMA` (default `ark`), `MEMTOWN_READS_PER_MINUTE` and `MEMTOWN_PUSHES_PER_MINUTE`.
