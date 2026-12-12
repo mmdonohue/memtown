@@ -23,7 +23,7 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  main { max-width: 760px; margin: 0 auto; padding: 32px 16px 64px; }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 16px 64px; }
   header h1 { margin: 0; font-size: 28px; letter-spacing: -0.01em; }
   header p { margin: 4px 0 24px; color: var(--muted); }
   form { display: flex; gap: 8px; margin-bottom: 24px; }
@@ -47,6 +47,24 @@
   .status { color: var(--muted); }
   .error { color: var(--bad); }
   footer { margin-top: 40px; color: var(--muted); font-size: 13px; }
+  h3.section { margin: 28px 0 12px; font-size: 15px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+  .grid.small { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; cursor: pointer; display: flex; flex-direction: column; }
+  .tile:hover, .tile:focus { border-color: var(--accent); outline: none; }
+  .tile .thumb { aspect-ratio: 4 / 3; background: var(--line); display: block; width: 100%; object-fit: cover; }
+  .tile .thumb.empty { display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; }
+  .tile .cap { padding: 10px 12px; }
+  .tile .cap .title { font-size: 15px; line-height: 1.3; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-top: 16px; }
+  .gallery img, .gallery video { width: 100%; max-height: 75vh; object-fit: contain; border-radius: 8px; display: block; }
+  @media (max-width: 600px) {
+    .grid, .grid.small { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .tile .cap { padding: 8px 10px; }
+  }
+  .actions { display: flex; flex-wrap: wrap; gap: 16px; margin: 8px 0 4px; font-size: 14px; }
+  .actions a { color: var(--accent); font-weight: 600; text-decoration: none; }
+  .badge { display: inline-block; margin-left: 6px; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -77,6 +95,69 @@
     const data = await res.json().catch(() => ({ error: { message: 'Unexpected response.' } }));
     if (!res.ok) throw new Error(data.error?.message || `Request failed (${res.status}).`);
     return data;
+  }
+
+  const image = list => (list || []).find(m => m.media_type === 'image') || null;
+  function thumb(media, label) {
+    if (!media) return el('div', { class: 'thumb empty' }, 'No image');
+    return el('img', { class: 'thumb', src: media.url, alt: media.alt || label || '', loading: 'lazy', decoding: 'async' });
+  }
+  function tile(title, media, meta, onopen) {
+    return el('div', { class: 'tile', tabindex: '0', role: 'link', onclick: onopen, onkeydown: e => { if (e.key === 'Enter') onopen(); } },
+      thumb(media, title),
+      el('div', { class: 'cap' }, el('div', { class: 'title' }, title || 'Untitled'), meta ? el('div', { class: 'meta' }, meta) : ''));
+  }
+  function gallery(media, title) {
+    if (!media || !media.length) return '';
+    return el('div', { class: 'gallery' }, media.map(m => m.media_type === 'video'
+      ? el('video', { src: m.url, controls: '', preload: 'metadata' })
+      : m.media_type === 'image' ? el('img', { src: m.url, alt: m.alt || title || '', loading: 'lazy', decoding: 'async' }) : ''));
+  }
+
+  async function home() {
+    show(el('p', { class: 'status' }, 'Loading…'));
+    const { results: list } = await api('collections');
+    if (!list.length) return all();
+    show(
+      el('div', { class: 'grid' }, list.map(c => tile(c.title, c.cover, `${c.member_count} item${c.member_count === 1 ? '' : 's'}`, () => go(`#/c/${encodeURIComponent(c.key || c.id)}`)))),
+      el('p', { class: 'meta' }, el('button', { class: 'link', onclick: () => go('#/all') }, 'All entries →')));
+  }
+
+  async function all() {
+    show(el('p', { class: 'status' }, 'Loading…'));
+    results((await api('artifacts')).results, 'Nothing has been published yet.');
+  }
+
+  async function collection(id, revision) {
+    show(el('p', { class: 'status' }, 'Loading…'));
+    const got = await api(`collections/${encodeURIComponent(id)}${revision ? `?revision=${revision}` : ''}`);
+    const v = got.version;
+    const open = m => () => go(`#/a/${encodeURIComponent(m.listing_id)}/${m.revision}`);
+    const direct = got.members.filter(m => m.parent == null);
+    const series = new Map();
+    for (const m of got.members.filter(m => m.parent != null)) {
+      if (!series.has(m.parent)) series.set(m.parent, []);
+      series.get(m.parent).push(m);
+    }
+    const bundleUrl = `/v1/collections/${encodeURIComponent(id)}/bundle${revision ? `?revision=${revision}` : ''}`;
+    show(
+      el('p', {}, el('button', { class: 'link', onclick: () => history.length > 1 ? history.back() : go('#/') }, '← Back')),
+      el('header', {},
+        el('h2', {}, v.title || 'Untitled'),
+        el('div', { class: 'meta' }, `Collection · revision ${v.revision} · ${direct.length} item${direct.length === 1 ? '' : 's'} · published ${new Date(v.published_at).toLocaleString()} by ${v.publisher}`),
+        el('div', {}, el('span', { class: v.verified ? 'verified' : 'failed' }, v.verified ? 'Verified' : 'Does not verify'), ' ', el('span', { class: 'hash' }, v.content_hash)),
+        v.summary ? el('p', {}, v.summary) : '',
+        el('div', { class: 'actions' }, el('a', { href: bundleUrl, target: '_blank', rel: 'noopener' }, 'Raw JSON (ark-bundle/1)'))),
+      gallery(v.media, v.title),
+      el('div', { class: 'grid', style: 'margin-top:16px' }, direct.map(m => {
+        const kids = series.get(m.key);
+        return tile(m.title, image(m.media), [m.entry_type, kids ? `series of ${kids.length}` : ''].filter(Boolean).join(' · '), open(m));
+      })),
+      ...[...series].map(([parent, kids]) => {
+        const p = got.members.find(m => m.key === parent);
+        return [el('h3', { class: 'section' }, p ? p.title : 'Series'),
+          el('div', { class: 'grid small' }, kids.map(m => tile(m.title, image(m.media), m.entry_type, open(m))))];
+      }).flat());
   }
 
   function results(list, empty) {
@@ -110,6 +191,7 @@
           title: x.verified ? x.content_hash : 'Does not verify',
           onclick: () => go(`#/a/${encodeURIComponent(id)}/${x.revision}`),
         }, `r${x.revision}${x.verified ? '' : ' ⚠'}`))),
+        gallery(v.media, v.title),
         v.body ? el('div', { class: 'body' }, v.body) : ''));
   }
 
@@ -120,13 +202,14 @@
     const q = new URLSearchParams(location.hash.split('?')[1] || '').get('q');
     try {
       if (kind === 'a' && id) return await entry(id, revision && /^\d+$/.test(revision) ? revision : null);
+      if (kind === 'c' && id) return await collection(id, revision && /^\d+$/.test(revision) ? revision : null);
+      if (kind === 'all') return await all();
       if (q) {
         document.getElementById('q').value = q;
         show(el('p', { class: 'status' }, 'Searching…'));
         return results((await api(`artifacts?q=${encodeURIComponent(q)}`)).results, `Nothing published matches "${q}".`);
       }
-      show(el('p', { class: 'status' }, 'Loading…'));
-      results((await api('artifacts')).results, 'Nothing has been published yet.');
+      await home();
     } catch (err) {
       show(el('p', { class: 'error' }, err.message));
     }

@@ -167,7 +167,7 @@ test('only the owner pushes, and a push has to have the right shape', (t) => {
       { listings: [{ origin_id: 'a', versions: [{ ...v, content_hash: 'md5:x' }] }] },
       { listings: [{ origin_id: 'a', versions: [{ ...v, published_at: 'yesterday' }] }] },
       { listings: [{ origin_id: 'a', versions: [{ ...v, derived_from: [{ listing_id: 'x' }] }] }] },
-      { listings: Array.from({ length: 101 }, (_, i) => ({ origin_id: 'l' + i, versions: [v] })) },
+      { listings: Array.from({ length: 2001 }, (_, i) => ({ origin_id: 'l' + i, versions: [v] })) },
     ];
     for (const pkg of bad) await assert.rejects(catalog.ingest(owner, pkg), { status: 400 }, JSON.stringify(pkg).slice(0, 80));
     assert.equal((await catalog.ingest(owner, { listings: [{ origin_id: 'a', versions: [v] }] })).created_versions, 1);

@@ -7,6 +7,9 @@
 //   GET  /v1/artifacts?q=&limit=        search (with q) or browse what is listed
 //   GET  /v1/artifacts/:id?revision=n   one published version, verified
 //   GET  /v1/artifacts/:id/lineage      its versions
+//   GET  /v1/collections?limit=          published collections (Arks with their members)
+//   GET  /v1/collections/:id?revision=n  one collection and its members, verified
+//   GET  /v1/collections/:id/bundle      that collection as an ark-bundle/1 document
 //   POST /v1/push                       the owner's push (Authorization: Bearer)
 //   GET  /v1/health
 //
@@ -85,7 +88,8 @@ function createHandler({
   ownerTokenSha256 = null,
   readsPerMinute = 120,
   pushesPerMinute = 10,
-  maxBody = 1_000_000,
+  // Vercel takes request bodies up to 4.5 MB.
+  maxBody = 4_000_000,
   log = (...a) => console.error(...a),
   now = Date.now,
 }) {
@@ -145,6 +149,23 @@ function createHandler({
     Object.entries(cors).forEach(([k, v]) => res.setHeader(k, v));
 
     if (route.length === 1 && route[0] === 'health') return send(res, 200, { ok: true });
+
+    if (route[0] === 'collections') {
+      const q = url.searchParams;
+      try { route.forEach((p, i) => { route[i] = decodeURIComponent(p); }); } catch {
+        return sendError(res, 400, 'BAD_URL', 'That is not a valid URL.');
+      }
+      if (q.has('revision') && !/^\d+$/.test(q.get('revision'))) return sendError(res, 400, 'INVALID_REVISION', 'A revision is a whole number from 1.');
+      const options = q.has('revision') ? { revision: Number(q.get('revision')) } : {};
+      if (route.length === 1) {
+        return run(res, c => c.collections(visitor(), q.has('limit') ? { limit: Number(q.get('limit')) } : {}), { cache: true });
+      }
+      if (route.length === 2) return run(res, c => c.collection(visitor(), route[1], options), { cache: true });
+      if (route.length === 3 && route[2] === 'bundle') {
+        // The document itself, not wrapped: what `ark.import` takes.
+        return run(res, async c => (await c.collectionBundle(visitor(), route[1], options)).bundle, { cache: true });
+      }
+    }
 
     if (route[0] === 'artifacts') {
       const q = url.searchParams;
