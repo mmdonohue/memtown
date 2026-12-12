@@ -16,10 +16,17 @@
 // never edited: publishing changed content adds the next version, and
 // publishing unchanged content returns the current one. Reading a version
 // recomputes its hash, so an edited version fails verification instead of
-// being served. Only the representation is copied: media, relations and the
+// being served. Only the representation is copied: relations and the
 // entry's metadata stay private.
+//
+// A version may also carry media references (url, content_hash, size) and,
+// for a collection, its members: other listings by key and revision. A
+// listing's key is the id its content had at the source (an Ark cloned
+// from Seravanna keeps its Seravanna ids), else the entry's own id, so the
+// same key names it locally, on the host and across re-clones.
 
 const crypto = require('node:crypto');
+const { bundle: arkBundle } = require('ark');
 
 const LISTING = 'memtown_listing';
 const VERSION = 'memtown_version';
@@ -29,19 +36,46 @@ const MAX_PUBLISHER = 80;
 const fail = (status, code, message) => Object.assign(new Error(message), { status, code });
 const call = (dispatch, ctx, action, payload) => dispatch({ action, payload }, ctx).then(r => r.data);
 
+const MEDIA_TYPES = new Set(['image', 'video', 'audio', 'file']);
+const nat = v => (Number.isInteger(v) && v >= 0 ? v : null);
+const textOr = (v, max) => (typeof v === 'string' ? v.slice(0, max) : null);
+
+// One media reference, every field typed. The hash is the source's claim
+// about the bytes; nothing here fetches them.
+function mediaRef(m) {
+  return {
+    media_type: MEDIA_TYPES.has(m?.media_type) ? m.media_type : 'file',
+    url: typeof m?.url === 'string' ? m.url : null,
+    content_hash: typeof m?.content_hash === 'string' ? m.content_hash : null,
+    mime_type: textOr(m?.mime_type, 100),
+    width: nat(m?.width), height: nat(m?.height),
+    alt: textOr(m?.alt, 1000),
+    role: typeof m?.role === 'string' ? m.role.slice(0, 40) : null,
+    sort_order: nat(m?.sort_order) ?? 0,
+  };
+}
+const memberRef = m => ({ key: String(m.key), revision: m.revision, parent: m.parent == null ? null : String(m.parent) });
+
 // The published representation and its hash. Keys are fixed and ordered, so
-// the same content always hashes the same.
+// the same content always hashes the same. A version with no media and no
+// members hashes exactly as versions always have.
 function representation(a) {
   return {
     entry_type: a.entry_type ?? a.artifact_type,
     title: a.title ?? null,
     summary: a.summary ?? null,
     body: a.body ?? null,
+    media: (Array.isArray(a.media) ? a.media : []).map(mediaRef),
+    members: (Array.isArray(a.members) ? a.members : []).map(memberRef),
+    cover: a.cover == null ? null : String(a.cover),
   };
 }
 function hashOf(rep) {
   const r = representation(rep);
-  const canonical = JSON.stringify([r.entry_type, r.title, r.summary, r.body]);
+  const base = [r.entry_type, r.title, r.summary, r.body];
+  const extra = r.media.length || r.members.length || r.cover != null
+    ? [arkBundle.canonical({ media: r.media, members: r.members, cover: r.cover })] : [];
+  const canonical = JSON.stringify([...base, ...extra]);
   return `sha256:${crypto.createHash('sha256').update(canonical, 'utf8').digest('hex')}`;
 }
 
@@ -71,12 +105,24 @@ function publisherArg(payload) {
 const listingMeta = l => l?.metadata?.memtown || {};
 const isListed = l => l?.context?.visibility === 'public' && !listingMeta(l).withdrawn_at;
 
-// The listing for an entry, as the owner sees it (withdrawn ones included).
-async function listingFor(dispatch, ctx, entryId) {
-  const { artifacts = [] } = await call(dispatch, ctx, 'artifact.search', {
-    artifact_type: LISTING, context: { memtown_entry: entryId }, limit: 2,
-  });
-  return artifacts[0] || null;
+// The key a listing goes by, which is public: the id its content had at
+// the source (a cloned Seravanna Ark's ids are already public there), else
+// an opaque hash of the entry's id, which is private and never shown.
+const keyOf = entry => {
+  const source = entry?.metadata?.provenance?.import?.source_artifact_id;
+  if (source) return String(source);
+  return `h${crypto.createHash('sha256').update(`memtown-entry:${entry.id}`, 'utf8').digest('hex').slice(0, 40)}`;
+};
+
+// The listing for a key, as the caller sees it (the owner sees withdrawn
+// ones). Listings from before keys were recorded are found by `entryId`.
+async function listingFor(dispatch, ctx, key, entryId = null) {
+  const lookups = [key && { memtown_key: key }, entryId && { memtown_entry: entryId }].filter(Boolean);
+  for (const context of lookups) {
+    const { artifacts = [] } = await call(dispatch, ctx, 'artifact.search', { artifact_type: LISTING, context, limit: 2 });
+    if (artifacts[0]) return artifacts[0];
+  }
+  return null;
 }
 
 // A hosted listing by the id it has in the catalog it was pushed from.
@@ -99,8 +145,10 @@ async function getListing(dispatch, ctx, id) {
     else throw err;
   }
   if (!listing || listing.artifact_type !== LISTING) {
-    const byOrigin = await listingByOrigin(dispatch, ctx, id);
-    if (byOrigin) ({ artifact: listing } = await call(dispatch, ctx, 'artifact.get', { artifact_id: byOrigin.id }));
+    // Its original id (hosted), else its key: the id its content had at the
+    // source, so a Seravanna Ark's id finds its collection.
+    const other = (await listingByOrigin(dispatch, ctx, id)) || (await listingFor(dispatch, ctx, id));
+    if (other) ({ artifact: listing } = await call(dispatch, ctx, 'artifact.get', { artifact_id: other.id }));
   }
   if (!listing || listing.artifact_type !== LISTING || listing.inactive) {
     throw fail(404, 'NOT_FOUND', `No published entry with id ${id}.`);
@@ -119,9 +167,10 @@ async function versionsOf(dispatch, ctx, listing) {
 }
 
 function versionView(listing, { row, meta }) {
-  const rep = representation({ ...row, entry_type: meta.entry_type });
+  const rep = representation({ ...row, entry_type: meta.entry_type, media: meta.media, members: meta.members, cover: meta.cover });
   return {
     listing_id: listing.id,
+    key: listing.context?.memtown_key || null,
     version_id: row.id,
     revision: meta.revision,
     ...rep,
@@ -137,6 +186,7 @@ function versionView(listing, { row, meta }) {
 
 const listingView = l => ({
   id: l.id,
+  key: l.context?.memtown_key || null,
   origin_id: l.context?.memtown_origin || null,
   title: l.title,
   summary: l.summary ?? null,
@@ -152,7 +202,7 @@ async function upstream(dispatch, ctx, entryId) {
   const { relations = [] } = await call(dispatch, ctx, 'artifact.get', { artifact_id: entryId });
   const pins = [];
   for (const r of relations.filter(r => r.relation_type === 'derived_from')) {
-    const listing = await listingFor(dispatch, ctx, r.target_artifact_id);
+    const listing = await listingFor(dispatch, ctx, null, r.target_artifact_id);
     if (!listing || !isListed(listing)) continue;
     const [latest] = await versionsOf(dispatch, ctx, listing);
     if (latest) pins.push({ listing_id: listing.id, revision: latest.meta.revision, content_hash: latest.meta.content_hash });
@@ -162,6 +212,87 @@ async function upstream(dispatch, ctx, entryId) {
 
 async function setVisibility(dispatch, ctx, ids, visibility) {
   for (const id of ids) await call(dispatch, ctx, 'artifact.update', { artifact_id: id, context: { visibility } });
+}
+
+// What publishing `rep` under `key` would do, without writing: new,
+// changed, unchanged, or relisted (unchanged but withdrawn).
+async function planOne(dispatch, ctx, key, rep, entryId = null) {
+  const listing = await listingFor(dispatch, ctx, key, entryId);
+  const versions = listing ? await versionsOf(dispatch, ctx, listing) : [];
+  const latest = versions[0] || null;
+  const contentHash = hashOf(rep);
+  const status = !latest ? 'new' : latest.meta.content_hash !== contentHash ? 'changed' : isListed(listing) ? 'unchanged' : 'relisted';
+  const revision = status === 'new' ? 1 : status === 'changed' ? latest.meta.revision + 1 : latest.meta.revision;
+  return { key, listing, versions, latest, contentHash, status, revision };
+}
+
+// Publish one representation under its key: the next version if it
+// changed, the current one if not, and listed either way.
+async function publishOne(dispatch, ctx, { key, entryId, catalogId, rep, publisher, derivedFrom = null, plan = null }) {
+  rep = representation(rep);
+  const p = plan || await planOne(dispatch, ctx, key, rep, entryId);
+  let { listing } = p;
+  if (!listing) {
+    ({ artifact: listing } = await call(dispatch, ctx, 'artifact.create', {
+      artifact_type: LISTING, title: rep.title, summary: rep.summary, visibility: 'private',
+      context: { memtown_key: key, memtown_entry: entryId, memtown_catalog: catalogId },
+      metadata: { memtown: { entry_type: rep.entry_type, latest_revision: 0 } },
+      skip_default_placement: true,
+    }));
+    await call(dispatch, ctx, 'artifact.relate', { source_id: listing.id, target_id: entryId, relation_type: 'published_from' });
+  } else if (listing.context?.memtown_entry !== entryId || !listing.context?.memtown_key) {
+    // A re-cloned entry: the listing follows the newest copy.
+    await call(dispatch, ctx, 'artifact.update', { artifact_id: listing.id, context: { memtown_key: key, memtown_entry: entryId } });
+  }
+
+  const { versions, latest } = p;
+  const wasListed = isListed(listing);
+  let version = latest;
+  let created = false;
+  if (!latest || latest.meta.content_hash !== p.contentHash) {
+    const revision = (latest?.meta.revision || 0) + 1;
+    const meta = {
+      revision, entry_type: rep.entry_type, content_hash: p.contentHash,
+      ...(rep.media.length ? { media: rep.media } : {}),
+      ...(rep.members.length ? { members: rep.members } : {}),
+      ...(rep.cover != null ? { cover: rep.cover } : {}),
+      published_at: new Date().toISOString(), publisher,
+      ledger_id: ctx.ledger_id || null,
+      supersedes: latest ? latest.row.id : null,
+      derived_from: derivedFrom || await upstream(dispatch, ctx, entryId),
+    };
+    const { artifact } = await call(dispatch, ctx, 'artifact.create', {
+      artifact_type: VERSION, title: rep.title, summary: rep.summary, body: rep.body, visibility: 'public',
+      context: { memtown_listing: listing.id },
+      metadata: { memtown: meta },
+      skip_default_placement: true,
+    });
+    await call(dispatch, ctx, 'artifact.relate', { source_id: listing.id, target_id: artifact.id, relation_type: 'contains', order_index: revision });
+    await call(dispatch, ctx, 'artifact.relate', { source_id: artifact.id, target_id: entryId, relation_type: 'derived_from' });
+    if (latest) await call(dispatch, ctx, 'artifact.relate', { source_id: artifact.id, target_id: latest.row.id, relation_type: 'supersedes' });
+    version = { row: { ...artifact, body: rep.body }, meta };
+    created = true;
+  }
+
+  if (!wasListed) await setVisibility(dispatch, ctx, versions.map(v => v.row.id), 'public');
+  const { artifact: updated } = await call(dispatch, ctx, 'artifact.update', {
+    artifact_id: listing.id, title: rep.title, summary: rep.summary,
+    context: { visibility: 'public' },
+    metadata: { memtown: { ...listingMeta(listing), entry_type: rep.entry_type, latest_revision: version.meta.revision, withdrawn_at: null } },
+  });
+  return { listing: updated, version, created, relisted: !wasListed && !created && !!latest };
+}
+
+// Take a listing out of discovery: it and its versions become private.
+async function withdrawListing(dispatch, ctx, listing) {
+  if (!isListed(listing)) return { listing, withdrawn: false };
+  const versions = await versionsOf(dispatch, ctx, listing);
+  await setVisibility(dispatch, ctx, [listing.id, ...versions.map(v => v.row.id)], 'private');
+  const { artifact } = await call(dispatch, ctx, 'artifact.update', {
+    artifact_id: listing.id,
+    metadata: { memtown: { ...listingMeta(listing), withdrawn_at: new Date().toISOString() } },
+  });
+  return { listing: artifact, withdrawn: true };
 }
 
 function actions(dispatch, { requireEntry }) {
@@ -174,54 +305,13 @@ function actions(dispatch, { requireEntry }) {
         const id = idArg(payload);
         const publisher = publisherArg(payload);
         const { catalog, entry } = await requireEntry(ctx, id);
-        const rep = representation(entry);
-        const contentHash = hashOf(rep);
-
-        let listing = await listingFor(dispatch, ctx, entry.id);
-        if (!listing) {
-          ({ artifact: listing } = await call(dispatch, ctx, 'artifact.create', {
-            artifact_type: LISTING, title: rep.title, summary: rep.summary, visibility: 'private',
-            context: { memtown_entry: entry.id, memtown_catalog: catalog.id },
-            metadata: { memtown: { entry_type: rep.entry_type, latest_revision: 0 } },
-            skip_default_placement: true,
-          }));
-          await call(dispatch, ctx, 'artifact.relate', { source_id: listing.id, target_id: entry.id, relation_type: 'published_from' });
+        if (entry.artifact_type === 'ark') {
+          throw fail(409, 'USE_BATCH', 'An Ark publishes as a collection, with its members: memtown publish --batch <id>.');
         }
-
-        const versions = await versionsOf(dispatch, ctx, listing);
-        const latest = versions[0] || null;
-        const wasListed = isListed(listing);
-        let version = latest;
-        let created = false;
-        if (!latest || latest.meta.content_hash !== contentHash) {
-          const revision = (latest?.meta.revision || 0) + 1;
-          const meta = {
-            revision, entry_type: rep.entry_type, content_hash: contentHash,
-            published_at: new Date().toISOString(), publisher,
-            ledger_id: ctx.ledger_id || null,
-            supersedes: latest ? latest.row.id : null,
-            derived_from: await upstream(dispatch, ctx, entry.id),
-          };
-          const { artifact } = await call(dispatch, ctx, 'artifact.create', {
-            artifact_type: VERSION, title: rep.title, summary: rep.summary, body: rep.body, visibility: 'public',
-            context: { memtown_listing: listing.id },
-            metadata: { memtown: meta },
-            skip_default_placement: true,
-          });
-          await call(dispatch, ctx, 'artifact.relate', { source_id: listing.id, target_id: artifact.id, relation_type: 'contains', order_index: revision });
-          await call(dispatch, ctx, 'artifact.relate', { source_id: artifact.id, target_id: entry.id, relation_type: 'derived_from' });
-          if (latest) await call(dispatch, ctx, 'artifact.relate', { source_id: artifact.id, target_id: latest.row.id, relation_type: 'supersedes' });
-          version = { row: { ...artifact, body: rep.body }, meta };
-          created = true;
-        }
-
-        if (!wasListed) await setVisibility(dispatch, ctx, versions.map(v => v.row.id), 'public');
-        const { artifact: updated } = await call(dispatch, ctx, 'artifact.update', {
-          artifact_id: listing.id, title: rep.title, summary: rep.summary,
-          context: { visibility: 'public' },
-          metadata: { memtown: { ...listingMeta(listing), entry_type: rep.entry_type, latest_revision: version.meta.revision, withdrawn_at: null } },
+        const r = await publishOne(dispatch, ctx, {
+          key: keyOf(entry), entryId: entry.id, catalogId: catalog.id, rep: entry, publisher,
         });
-        return { data: { listing: listingView(updated), version: versionView(updated, version), created, relisted: !wasListed && !created && !!latest } };
+        return { data: { listing: listingView(r.listing), version: versionView(r.listing, r.version), created: r.created, relisted: r.relisted } };
       },
     },
 
@@ -231,21 +321,13 @@ function actions(dispatch, { requireEntry }) {
       capability: 'memtown.publish',
       async handler(ctx, payload = {}) {
         const id = idArg(payload);
-        let listing = await listingFor(dispatch, ctx, id);
+        let listing = await listingFor(dispatch, ctx, null, id);
         if (!listing) listing = await getListing(dispatch, ctx, id);
-        const wasListed = isListed(listing);
-        if (wasListed) {
-          const versions = await versionsOf(dispatch, ctx, listing);
-          await setVisibility(dispatch, ctx, [listing.id, ...versions.map(v => v.row.id)], 'private');
-          ({ artifact: listing } = await call(dispatch, ctx, 'artifact.update', {
-            artifact_id: listing.id,
-            metadata: { memtown: { ...listingMeta(listing), withdrawn_at: new Date().toISOString() } },
-          }));
-        }
+        const r = await withdrawListing(dispatch, ctx, listing);
         return {
           data: {
-            listing: listingView(listing),
-            withdrawn: wasListed,
+            listing: listingView(r.listing),
+            withdrawn: r.withdrawn,
             note: 'Withdrawn from discovery. Copies anyone already retrieved are not recalled.',
           },
         };
@@ -321,4 +403,4 @@ function actions(dispatch, { requireEntry }) {
   };
 }
 
-module.exports = { actions, hashOf, representation, getListing, versionsOf, listingByOrigin, listingMeta, isListed, listingView, versionView, idArg, fail, call, LISTING, VERSION };
+module.exports = { actions, hashOf, representation, mediaRef, keyOf, listingFor, planOne, publishOne, withdrawListing, getListing, versionsOf, listingByOrigin, listingMeta, isListed, listingView, versionView, idArg, fail, call, LISTING, VERSION };

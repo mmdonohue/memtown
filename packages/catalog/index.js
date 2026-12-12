@@ -15,6 +15,7 @@
 const fs = require('node:fs');
 const publishing = require('./publish');
 const pushing = require('./push');
+const collecting = require('./collections');
 const os = require('node:os');
 const path = require('node:path');
 
@@ -92,7 +93,7 @@ async function requireEntry(dispatch, ctx, id) {
 
 // The actions, as ARK's bootstrap takes them. dispatch is ARK's, bound in
 // open() once the runtime exists.
-function actions(dispatch) {
+function actions(dispatch, { mediaHosts = null } = {}) {
   return {
     // Set up the catalog once; later runs change nothing. The sample entry is
     // added only to a catalog with no entries.
@@ -139,7 +140,8 @@ function actions(dispatch) {
     },
 
     ...publishing.actions(dispatch, { requireEntry: (ctx, id) => requireEntry(dispatch, ctx, id) }),
-    ...pushing.actions(dispatch, { requireCatalog: ctx => requireCatalog(dispatch, ctx) }),
+    ...pushing.actions(dispatch, { requireCatalog: ctx => requireCatalog(dispatch, ctx), mediaHosts }),
+    ...collecting.actions(dispatch, { requireCatalog: ctx => requireCatalog(dispatch, ctx), members: (ctx, catalog) => members(dispatch, ctx, catalog) }),
   };
 }
 
@@ -152,9 +154,10 @@ function defaultHome() {
 // catalog in `home`, or, given a Supabase `client` (hosted), ARK's Postgres
 // adapter over it. ARK runs one runtime per process, so a process opens one
 // catalog. `log` receives ARK's startup messages, which are diagnostics, not
-// a command's output.
+// a command's output. `mediaHosts`: the hosts a pushed media reference may
+// point at (hosted); null takes any https host (a local catalog).
 let opened = null;
-async function open({ home = defaultHome(), client = null, log = (...args) => console.error(...args) } = {}) {
+async function open({ home = defaultHome(), client = null, mediaHosts = null, log = (...args) => console.error(...args) } = {}) {
   home = client ? 'hosted' : path.resolve(home);
   if (opened) {
     if (opened.home !== home) throw new Error(`This process already opened the catalog at ${opened.home}`);
@@ -169,7 +172,7 @@ async function open({ home = defaultHome(), client = null, log = (...args) => co
     await ark.bootstrap({
       db: client ? { client } : { driver: 'sqlite', path: path.join(home, 'catalog.sqlite') },
       capabilities: CAPABILITIES,
-      actions: actions(ark.dispatch),
+      actions: actions(ark.dispatch, { mediaHosts }),
     });
   } finally {
     Object.assign(console, saved);
@@ -188,6 +191,11 @@ async function open({ home = defaultHome(), client = null, log = (...args) => co
     browse: (ctx, options = {}) => run('memtown.browse', options, ctx),
     export: ctx => run('memtown.export', {}, ctx),
     ingest: (ctx, pkg) => run('memtown.ingest', pkg, ctx),
+    clone: (ctx, bundle, options = {}) => run('memtown.clone', { bundle, include_private: options.includePrivate === true }, ctx),
+    publishBatch: (ctx, options = {}) => run('memtown.publish_batch', options, ctx),
+    collections: (ctx, options = {}) => run('memtown.collections', options, ctx),
+    collection: (ctx, id, options = {}) => run('memtown.collection', { id, ...options }, ctx),
+    collectionBundle: (ctx, id, options = {}) => run('memtown.collection_bundle', { id, ...options }, ctx),
     // The action's ledger entry, for audits and tests.
     dispatch: (input, ctx) => ark.dispatch(input, ctx),
   };

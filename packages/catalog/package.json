@@ -9,6 +9,6 @@
     "node": ">=18"
   },
   "dependencies": {
-    "ark": "git+https://github.com/mmdonohue/ark.git#87c5be53cf09282f1cf01300b96fcba647ee6c74"
+    "ark": "git+https://github.com/mmdonohue/ark.git#b49ef9571487b0b97fe314b37ba44346900fded5"
   }
 }

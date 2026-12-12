@@ -7,7 +7,9 @@
 // @memtown/catalog (which runs it through ARK's governed dispatch), and
 // prints the answer. No catalog logic lives here.
 
+const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 const { open } = require('@memtown/catalog');
 const { version } = require('../package.json');
 
@@ -18,6 +20,11 @@ Commands:
   catalog list           list the catalog's entries
   show <id>              show one entry
   publish <id>           publish an entry; unchanged content keeps its version
+  publish --batch [<id>] publish Ark entries (all, or one) as collections with
+                         their members; only what was public at the source
+  clone <path>           bring Arks from \`ark export\` (a folder or one
+                         .ark.bundle.json) into the catalog
+  collections            list published collections
   withdraw <id>          take a published entry out of discovery
   search <words...>      search what is published
   get <id>               show a published entry, verified against its hash
@@ -31,6 +38,8 @@ Options:
   --revision <n>         get: a given revision instead of the latest
   --public               search, get, lineage: see only what a visitor sees
   --to <url>             push: the hosted catalog (default: $MEMTOWN_REMOTE)
+  --dry-run              publish --batch: show what it would do, change nothing
+  --private              clone: take private bundles too; they stay private here
 
 The push token is read from $MEMTOWN_PUSH_TOKEN, never from arguments.
   -h, --help             show this help
@@ -57,7 +66,7 @@ function visitor() {
 }
 
 function parse(argv) {
-  const args = { json: false, home: undefined, public: false, words: [] };
+  const args = { json: false, home: undefined, public: false, batch: false, dryRun: false, private: false, words: [] };
   const value = (i, name, what) => {
     if (!argv[i + 1]) throw usage(`${name} needs ${what}`);
     return argv[i + 1];
@@ -66,6 +75,9 @@ function parse(argv) {
     const a = argv[i];
     if (a === '--json') args.json = true;
     else if (a === '--public') args.public = true;
+    else if (a === '--batch') args.batch = true;
+    else if (a === '--dry-run') args.dryRun = true;
+    else if (a === '--private') args.private = true;
     else if (a === '--home') args.home = value(i++, '--home', 'a folder');
     else if (a.startsWith('--home=')) args.home = a.slice('--home='.length);
     else if (a === '--publisher') args.publisher = value(i++, '--publisher', 'a name');
@@ -94,6 +106,14 @@ function command(words, args) {
   let cmd;
   if (first === 'init' && words.length === 1) cmd = { op: 'init' };
   else if (first === 'push' && words.length === 1) cmd = { op: 'push' };
+  else if (first === 'collections' && words.length === 1) cmd = { op: 'collections' };
+  else if (first === 'publish' && args.batch) {
+    if (words.length > 2) throw usage('publish --batch takes at most one id: memtown publish --batch [<id>]');
+    cmd = { op: 'batch', id: second ?? null };
+  } else if (first === 'clone') {
+    if (words.length !== 2) throw usage('clone takes one path: memtown clone <folder or .ark.bundle.json>');
+    cmd = { op: 'clone', path: second };
+  }
   else if (first === 'catalog' && second === 'list' && rest.length === 0) cmd = { op: 'list' };
   else if (ONE_ID.includes(first)) {
     if (words.length !== 2) throw usage(`${first} takes one id: memtown ${first} <id>`);
@@ -103,9 +123,11 @@ function command(words, args) {
     cmd = { op: 'search', query: words.slice(1).join(' ') };
   } else throw usage(first ? `Unknown command: ${words.join(' ')}` : 'Give a command.');
   if (args.public && !DISCOVERY.includes(cmd.op)) throw usage('--public goes with search, get or lineage');
-  if (args.publisher != null && cmd.op !== 'publish') throw usage('--publisher goes with publish');
+  if (args.publisher != null && cmd.op !== 'publish' && cmd.op !== 'batch') throw usage('--publisher goes with publish');
   if (args.revision != null && cmd.op !== 'get') throw usage('--revision goes with get');
   if (args.to != null && cmd.op !== 'push') throw usage('--to goes with push');
+  if (args.dryRun && cmd.op !== 'batch') throw usage('--dry-run goes with publish --batch');
+  if (args.private && cmd.op !== 'clone') throw usage('--private goes with clone');
   return cmd;
 }
 
@@ -120,7 +142,40 @@ function run(catalog, ctx, cmd, args) {
     case 'get': return catalog.get(ctx, cmd.id, args.revision != null ? { revision: args.revision } : {});
     case 'lineage': return catalog.lineage(ctx, cmd.id);
     case 'push': return push(catalog, ctx, args);
+    case 'collections': return catalog.collections(ctx);
+    case 'batch': return catalog.publishBatch(ctx, {
+      ...(cmd.id ? { id: cmd.id } : {}), dry_run: args.dryRun, ...(args.publisher != null ? { publisher: args.publisher } : {}),
+    });
+    case 'clone': return clone(catalog, ctx, cmd.path, args);
   }
+}
+
+// The bundles at `p`: an export folder (its index.json says which files are
+// current), or one bundle file.
+function bundlesAt(p) {
+  const fail = (code, message) => Object.assign(new Error(message), { code, status: 400 });
+  let stat;
+  try { stat = fs.statSync(p); } catch { throw fail('NOT_FOUND', `${p} doesn't exist.`); }
+  const read = f => {
+    try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { throw fail('BAD_BUNDLE', `${f} isn't valid JSON.`); }
+  };
+  if (stat.isFile()) return [{ file: p, bundle: read(p) }];
+  const indexFile = path.join(p, 'index.json');
+  if (!fs.existsSync(indexFile)) throw fail('NO_INDEX', `${p} has no index.json; give an \`ark export --all\` folder or one bundle file.`);
+  const index = read(indexFile);
+  return (index.arks || []).filter(r => r.file).map(r => ({ file: path.join(p, path.basename(r.file)), bundle: read(path.join(p, path.basename(r.file))) }));
+}
+
+async function clone(catalog, ctx, p, args) {
+  const results = [];
+  for (const { file, bundle } of bundlesAt(p)) {
+    try {
+      results.push({ file, ...(await catalog.clone(ctx, bundle, { includePrivate: args.private })) });
+    } catch (err) {
+      results.push({ file, error: { code: err.code || 'ERROR', message: err.message } });
+    }
+  }
+  return { results };
 }
 
 // Export what the owner published and send it to the hosted catalog. The
@@ -167,6 +222,30 @@ function render(op, data, home) {
     const v = data.version;
     const how = data.created ? `Published revision ${v.revision}` : data.relisted ? `Listed again at revision ${v.revision}` : `Unchanged since revision ${v.revision}`;
     return [`${how} of ${v.title}.`, `  listing  ${data.listing.id}`, `  hash     ${v.content_hash}`].join('\n');
+  }
+  if (op === 'clone') {
+    if (!data.results.length) return 'No bundles to clone.';
+    return data.results.map(r => {
+      const name = path.basename(r.file);
+      if (r.error) return `  !!  ${name}: ${r.error.message}`;
+      if (r.already_cloned) return `  ==  ${name}: already cloned`;
+      return `  ++  ${r.title}  ${r.ark_id}${r.replaced.length ? `  (replaced ${r.replaced.length} older copy)` : ''}`;
+    }).join('\n');
+  }
+  if (op === 'batch') {
+    if (!data.collections.length) return 'No Ark entries to publish. Clone some with `memtown clone <folder>`.';
+    const lines = [data.dry_run ? 'Dry run, nothing changed:' : 'Published:'];
+    for (const c of data.collections) {
+      if (c.skipped) { lines.push(`  --  ${c.title}: skipped, ${c.skipped}`); continue; }
+      const i = c.items;
+      lines.push(`  ${c.status === 'unchanged' ? '==' : '++'}  ${c.title}  r${c.revision} (${c.status})  ${i.total} items: ${i.new} new, ${i.changed} changed, ${i.unchanged} unchanged${i.relisted ? `, ${i.relisted} relisted` : ''}; ${c.media} images`);
+      for (const w of c.withdrawals) lines.push(`        withdraws ${w.title}`);
+    }
+    return lines.join('\n');
+  }
+  if (op === 'collections') {
+    if (!data.results.length) return 'No collections published.';
+    return data.results.map(r => `${r.id}  r${r.latest_revision}  ${r.member_count} items  ${r.title}`).join('\n');
   }
   if (op === 'push') {
     if (!data.listings.length) return `Nothing published to push to ${data.remote}.`;

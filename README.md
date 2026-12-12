@@ -31,6 +31,9 @@ npx memtown show <id>
 | `memtown search <words...>` | Search what is published |
 | `memtown get <id>` | Show a published entry, verified against its hash |
 | `memtown lineage <id>` | List a published entry's versions and what each was derived from |
+| `memtown clone <path>` | Bring Arks from `ark export` (an `--all` folder, or one `.ark.bundle.json`) into the catalog |
+| `memtown publish --batch [<id>]` | Publish Ark entries (all, or one) as collections, with their members |
+| `memtown collections` | List published collections |
 | `memtown push` | Send what you've published to a hosted catalog |
 
 Options:
@@ -39,6 +42,8 @@ Options:
 - `--publisher <name>` (publish): the name shown as the publisher. The default is `anonymous`.
 - `--revision <n>` (get): a given revision instead of the latest.
 - `--public` (search, get, lineage): see only what an anonymous visitor sees.
+- `--batch`, `--dry-run` (publish): publish Ark entries as collections; with `--dry-run`, only show what it would do.
+- `--private` (clone): also take a bundle exported with private content (`ark export --all --private`). It stays private here, and a batch publish still leaves out anything that was private at the source.
 - `--to <url>` (push): the hosted catalog. `MEMTOWN_REMOTE` does the same. The token comes only from `MEMTOWN_PUSH_TOKEN`, never from arguments, and only travels over https (or plain http to localhost).
 - `MEMTOWN_DEBUG=1`: show ARK's startup messages on stderr.
 
@@ -93,12 +98,16 @@ Other clients use the same command, `node …/memtown-mcp.js`, over stdio. Add `
 | `GET /v1/artifacts?q=…&limit=…` | Search (with `q`) or browse what is listed |
 | `GET /v1/artifacts/:id?revision=n` | One published version, verified. `:id` is the hosted id or the local listing id |
 | `GET /v1/artifacts/:id/lineage` | Its versions |
+| `GET /v1/collections?limit=…` | Published collections, each with its cover and item count |
+| `GET /v1/collections/:id?revision=n` | One collection and its items, verified. `:id` is the hosted id or the source Ark's id |
+| `GET /v1/collections/:id/bundle?revision=n` | That collection as an `ark-bundle/1` document (`scope: "public"`) that `ark.import` takes unchanged |
 | `POST /v1/push` | The owner's push, with `Authorization: Bearer <token>` |
 | `GET /v1/health` | |
 
 - **Reads** are public and run as an anonymous visitor. **Pushes** need the owner token. The server only holds its SHA-256, and refuses every push if none is set.
 - **The host checks every push:** it recomputes each version's hash, never changes a revision it already has, and writes nothing if it refuses any part. A withdrawn listing is sent without its content, and the host takes it out of discovery too. Copies already retrieved can't be recalled.
-- **Limits:** a push is at most 1 MB and 100 listings of 100 versions; a search is at most 200 characters. Requests per address are limited per minute (120 reads, 10 pushes, per server instance), with 429 and `Retry-After`.
+- **Images** are references, not copies: `https` URLs on a host listed in `MEMTOWN_MEDIA_HOSTS`, checked on every push. The same host must be in `img-src` and `media-src` in `apps/api/vercel.json`.
+- **Limits:** a push is at most 4 MB and 2,000 listings of 100 versions; a search is at most 200 characters. Requests per address are limited per minute (120 reads, 10 pushes, per server instance), with 429 and `Retry-After`.
 - **Caching:** successful reads are cached at the edge for 60 seconds (`s-maxage=60`, then up to 5 minutes stale while refreshing). So a push or withdrawal shows within about a minute. Errors aren't cached.
 
 ### Setting it up (owner)
@@ -108,6 +117,7 @@ Other clients use the same command, `node …/memtown-mcp.js`, over stdio. Add `
 3. **Vercel.** Create a separate project with root directory `apps/api`. Node is pinned to 22.x in `apps/api/package.json`, because ARK's `better-sqlite3` has no prebuilt binary for Node 24 and fails to compile there. Set these environment variables:
    - `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`;
    - `MEMTOWN_OWNER_TOKEN_SHA256`;
+   - `MEMTOWN_MEDIA_HOSTS`: the hosts images may come from, comma-separated (Seravanna's storage: `idvxrlgdthkbbjtjyqsc.supabase.co`). Unset, a push with images is refused;
    - optionally `MEMTOWN_DB_SCHEMA` (default `ark`), `MEMTOWN_READS_PER_MINUTE` and `MEMTOWN_PUSHES_PER_MINUTE`.
 4. **Domain.** Map `memtown.moxilabs.ai` to that project last. ZuZu keeps `moxilabs.ai`.
 
@@ -122,7 +132,8 @@ Run it locally with `MEMTOWN_HOME=/tmp/hosted node apps/api/server.js` (a SQLite
 
 Everything in the catalog is private until you publish it, one entry at a time.
 
-- **What is shared:** an entry's type, title, summary and body, copied into a new *version* when you publish. Its media, relations and metadata stay private, and so does the entry itself.
+- **What is shared:** an entry's type, title, summary and body, copied into a new *version* when you publish, with references to its images (URL, hash, size). Its relations and metadata stay private, and so does the entry itself.
+- **Collections:** an Ark publishes with `publish --batch`: each item that was public at the source becomes a listing, and the Ark's version names its items by key and revision, in order, with each series piece under its series. A listing's key is the id its content had at the source, so pushing a newer export adds versions instead of new listings. An item made private or removed at the source is withdrawn on the next batch.
 - **Versions don't change.** Publishing again with the same content returns the current version. Publishing after an edit adds the next revision, and earlier revisions stay retrievable with `get --revision`.
 - **Integrity:** each version stores a SHA-256 of what it shares. `get` recomputes it and refuses a version that no longer matches. `lineage` marks it as not verifying.
 - **Lineage:** each version records the revision it superseded. If the entry is `derived_from` other entries (an ARK relation) that are published, it records their listing and the revision it was derived from. Unpublished sources are left out, not named.

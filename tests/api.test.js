@@ -133,7 +133,7 @@ test('bounds: methods, routes, bodies, inputs', async (t) => {
   assert.equal((await get(base, '/elsewhere')).status, 404);
   assert.equal((await get(base, '/v1/push', { method: 'POST', headers: { ...auth, 'Content-Type': 'text/plain' }, body: '{}' })).status, 415);
   assert.equal((await get(base, '/v1/push', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: '{nope' })).status, 400);
-  const big = JSON.stringify({ listings: [], pad: 'x'.repeat(1_100_000) });
+  const big = JSON.stringify({ listings: [], pad: 'x'.repeat(4_100_000) });
   assert.equal((await get(base, '/v1/push', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: big })).status, 413);
   assert.equal((await get(base, `/v1/artifacts?q=${'q'.repeat(201)}`)).body.error.code, 'QUERY_TOO_LONG');
   assert.equal((await get(base, '/v1/artifacts?limit=500')).body.error.code, 'INVALID_LIMIT');
