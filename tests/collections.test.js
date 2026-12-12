@@ -188,6 +188,30 @@ test('a private bundle clones only when asked, and only what was public at the s
   for (const id of [src.ids.secretPiece, src.ids.draft]) assert.ok(!published.includes(id), 'private at the source: never published');
 });
 
+// From production: reads made two queries per item (13 s for a 19-item
+// collection on Supabase). They read in bulk now, so the count stays flat.
+test('collection reads take a fixed number of queries, however many items', (t) => {
+  const h = homes(t, 'source', 'local');
+  const src = inCatalog(h.source, SOURCE + `
+    for (let i = 0; i < 40; i++) await ark('ark.add_artifact', { ark_id: arkId, artifact_id: await note('photo', 'Extra ' + i, 'public') });
+  ` + exportPublic);
+  const r = inCatalog(h.local, `
+    await catalog.init(owner); await catalog.clone(owner, INPUT.bundle); await catalog.publishBatch(owner, {});
+    let n = 0;
+    for (const m of ['query', 'findById']) { const orig = Artifact()[m].bind(Artifact()); Artifact()[m] = (...a) => { n++; return orig(...a); }; }
+    const count = async fn => { n = 0; const out = await fn(); return { n, out }; };
+    const list = await count(() => catalog.collections(guest));
+    const page = await count(() => catalog.collection(guest, INPUT.arkId));
+    const bundle = await count(() => catalog.collectionBundle(guest, INPUT.arkId));
+    return { list: list.n, page: page.n, members: page.out.members.length, bundle: bundle.n, artifacts: bundle.out.bundle.artifacts.length };
+  `, src);
+  assert.equal(r.members, 44);
+  assert.equal(r.artifacts, 44);
+  assert.ok(r.list <= 8, `list: ${r.list} queries`);
+  assert.ok(r.page <= 10, `page: ${r.page} queries`);
+  assert.ok(r.bundle <= 10, `bundle: ${r.bundle} queries`);
+});
+
 test('a push carries collections; the host checks media hosts and members before writing anything', (t) => {
   const h = homes(t, 'source', 'local', 'hosted', 'strict');
   const src = inCatalog(h.source, SOURCE + exportPublic);

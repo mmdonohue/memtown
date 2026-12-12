@@ -254,7 +254,10 @@ function actions(dispatch, { requireCatalog, mediaHosts = null }) {
           const { artifact: updated } = await call(dispatch, ctx, 'artifact.update', {
             artifact_id: listing.id,
             ...(latest ? { title: latest.title, summary: latest.summary } : {}),
-            context: { visibility: listed ? 'public' : 'private', ...(l.key ? { memtown_key: l.key } : {}) },
+            context: {
+              visibility: listed ? 'public' : 'private', ...(l.key ? { memtown_key: l.key } : {}),
+              ...(latest ? { memtown_collection: latest.entry_type === 'ark' ? 'yes' : null } : {}),
+            },
             metadata: { memtown: {
               ...P.listingMeta(listing),
               ...(latest ? { entry_type: latest.entry_type, latest_revision: latest.revision } : {}),

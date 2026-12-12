@@ -156,6 +156,48 @@ async function getListing(dispatch, ctx, id) {
   return listing;
 }
 
+// Rows of one type whose context `key` is any of `values`, in as few
+// searches as ARK allows (200 values, 500 rows each). A search that comes
+// back full may have been cut short, so it's split and asked again.
+const IN_MAX = 200;
+const ROWS = 500;
+async function searchAny(dispatch, ctx, artifactType, key, values) {
+  const out = [];
+  const ask = async part => {
+    const { artifacts = [] } = await call(dispatch, ctx, 'artifact.search', {
+      artifact_type: artifactType, context: { [key]: part }, limit: ROWS, with_body: true,
+    });
+    if (artifacts.length < ROWS) return out.push(...artifacts);
+    if (part.length === 1) throw fail(500, 'TOO_MANY_ROWS', `More than ${ROWS} ${artifactType} rows for one ${key}.`);
+    await ask(part.slice(0, part.length / 2));
+    await ask(part.slice(part.length / 2));
+  };
+  const all = [...new Set(values.filter(v => v != null).map(String))];
+  for (let i = 0; i < all.length; i += IN_MAX) await ask(all.slice(i, i + IN_MAX));
+  return out;
+}
+
+const asVersion = v => ({ row: v, meta: v.metadata?.memtown || {} });
+const newestFirst = (a, b) => b.meta.revision - a.meta.revision;
+
+// Listings by key, in bulk: key -> listing (as the caller sees it).
+async function listingsByKeys(dispatch, ctx, keys) {
+  const rows = await searchAny(dispatch, ctx, LISTING, 'memtown_key', keys);
+  const out = new Map();
+  for (const l of rows) if (!out.has(l.context.memtown_key)) out.set(l.context.memtown_key, l);
+  return out;
+}
+
+// Versions of many listings, in bulk: listing id -> versions, newest first.
+async function versionsByListing(dispatch, ctx, listingIds) {
+  const out = new Map(listingIds.map(id => [String(id), []]));
+  for (const v of await searchAny(dispatch, ctx, VERSION, 'memtown_listing', listingIds)) {
+    out.get(String(v.context.memtown_listing))?.push(asVersion(v));
+  }
+  for (const list of out.values()) list.sort(newestFirst);
+  return out;
+}
+
 // A listing's versions, newest first, each checked against its hash.
 async function versionsOf(dispatch, ctx, listing) {
   const { artifacts = [] } = await call(dispatch, ctx, 'artifact.search', {
@@ -277,7 +319,7 @@ async function publishOne(dispatch, ctx, { key, entryId, catalogId, rep, publish
   if (!wasListed) await setVisibility(dispatch, ctx, versions.map(v => v.row.id), 'public');
   const { artifact: updated } = await call(dispatch, ctx, 'artifact.update', {
     artifact_id: listing.id, title: rep.title, summary: rep.summary,
-    context: { visibility: 'public' },
+    context: { visibility: 'public', memtown_collection: rep.entry_type === 'ark' ? 'yes' : null },
     metadata: { memtown: { ...listingMeta(listing), entry_type: rep.entry_type, latest_revision: version.meta.revision, withdrawn_at: null } },
   });
   return { listing: updated, version, created, relisted: !wasListed && !created && !!latest };
@@ -403,4 +445,4 @@ function actions(dispatch, { requireEntry }) {
   };
 }
 
-module.exports = { actions, hashOf, representation, mediaRef, keyOf, listingFor, planOne, publishOne, withdrawListing, getListing, versionsOf, listingByOrigin, listingMeta, isListed, listingView, versionView, idArg, fail, call, LISTING, VERSION };
+module.exports = { actions, hashOf, representation, mediaRef, keyOf, listingFor, listingsByKeys, versionsByListing, planOne, publishOne, withdrawListing, getListing, versionsOf, listingByOrigin, listingMeta, isListed, listingView, versionView, idArg, fail, call, LISTING, VERSION };

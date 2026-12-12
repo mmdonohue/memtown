@@ -17,7 +17,7 @@
 const { bundle: arkBundle } = require('ark');
 const P = require('./publish');
 
-const { fail, call, representation, keyOf, listingFor, planOne, publishOne, withdrawListing, versionsOf, getListing, isListed, listingView, versionView, LISTING } = P;
+const { fail, call, representation, keyOf, planOne, publishOne, withdrawListing, versionsOf, getListing, isListed, listingView, versionView, listingsByKeys, versionsByListing, LISTING } = P;
 
 const MAX_MEMBERS = 2000;
 
@@ -107,15 +107,22 @@ async function planCollection(dispatch, ctx, entry) {
   return { key: arkKey, title: ark.title, ark, rep, plan, items, gone };
 }
 
+// Listed collections. Their listings carry a context marker, so this is one
+// search; a catalog published before the marker existed is scanned instead
+// (500 listings at most) until its next publish or push adds it.
+async function listedCollections(dispatch, ctx) {
+  const search = context => call(dispatch, ctx, 'artifact.search', { artifact_type: LISTING, ...(context ? { context } : {}), limit: 500 })
+    .then(r => (r.artifacts || []).filter(l => isListed(l) && P.listingMeta(l).entry_type === 'ark'));
+  const marked = await search({ memtown_collection: 'yes' });
+  return marked.length ? marked : search(null);
+}
+
 // Keys a listed collection still names, other than the ones in `except`.
 async function keysInOtherCollections(dispatch, ctx, except) {
-  const { artifacts = [] } = await call(dispatch, ctx, 'artifact.search', { artifact_type: LISTING, limit: 1000 });
+  const others = (await listedCollections(dispatch, ctx)).filter(l => !except.has(l.context?.memtown_key));
+  const versions = await versionsByListing(dispatch, ctx, others.map(l => l.id));
   const keys = new Set();
-  for (const l of artifacts) {
-    if (!isListed(l) || P.listingMeta(l).entry_type !== 'ark' || except.has(l.context?.memtown_key)) continue;
-    const [latest] = await versionsOf(dispatch, ctx, l);
-    for (const m of latest?.meta.members || []) keys.add(m.key);
-  }
+  for (const l of others) for (const m of versions.get(l.id)[0]?.meta.members || []) keys.add(m.key);
   return keys;
 }
 
@@ -147,17 +154,24 @@ async function requireCollection(dispatch, ctx, id) {
   return listing;
 }
 
-// Each member at the revision the collection names, verified. A member
-// withdrawn since, or one that no longer verifies, is left out.
-async function resolveMembers(dispatch, ctx, version) {
-  const out = [];
-  for (const m of version.members) {
-    const listing = await listingFor(dispatch, ctx, m.key);
+// Each member at the revision the collection names, verified, read in bulk
+// (a few searches, whatever the size). A member withdrawn since, or one that
+// no longer verifies, is left out. Also returns each member's versions, for
+// the bundle's history.
+async function resolveMembers(dispatch, ctx, members) {
+  const listings = await listingsByKeys(dispatch, ctx, members.map(m => m.key));
+  const listed = [...listings.values()].filter(isListed);
+  const versions = await versionsByListing(dispatch, ctx, listed.map(l => l.id));
+  const shown = [];
+  for (const m of members) {
+    const listing = listings.get(m.key);
     if (!listing || !isListed(listing)) continue;
-    const v = await latestVerified(dispatch, ctx, listing, m.revision);
-    if (v) out.push({ ...v, parent: m.parent });
+    const found = versions.get(listing.id).find(v => v.meta.revision === m.revision);
+    if (!found) continue;
+    const view = versionView(listing, found);
+    if (view.verified) shown.push({ ...view, parent: m.parent });
   }
-  return out;
+  return { shown, versions };
 }
 
 const coverOf = (version, members) => {
@@ -169,7 +183,7 @@ const coverOf = (version, members) => {
 // A published collection as ark-bundle/1. Ids are MemTown's listing ids,
 // and timestamps the versions' own, so a revision is always the same bundle.
 // History is MemTown's: one event per published revision, no payloads.
-async function collectionBundle(dispatch, ctx, listing, version, members) {
+async function collectionBundle(dispatch, ctx, listing, version, members, memberVersions) {
   const asArtifact = (id, v) => {
     const a = {
       id, artifact_type: v.entry_type, title: v.title, slug: null, summary: v.summary, body: v.body, status: null,
@@ -199,10 +213,10 @@ async function collectionBundle(dispatch, ctx, listing, version, members) {
     sort_order: x.sort_order, metadata: x.role ? { representation_role: x.role } : {}, content_hash: x.content_hash,
   })));
   const history = [];
-  for (const [id, l] of [[listing.id, listing], ...unique.map(m => [m.listing_id, null])]) {
-    const owner = l || await getListing(dispatch, ctx, id);
-    const upTo = id === listing.id ? version.revision : unique.find(m => m.listing_id === id).revision;
-    for (const v of (await versionsOf(dispatch, ctx, owner)).reverse()) {
+  const own = await versionsOf(dispatch, ctx, listing);
+  for (const [id, upTo] of [[listing.id, version.revision], ...unique.map(m => [m.listing_id, m.revision])]) {
+    const list = id === listing.id ? own : memberVersions.get(id) || [];
+    for (const v of [...list].reverse()) {
       if (v.meta.revision > upTo) continue;
       history.push({ artifact_id: id, event_type: 'memtown.published', event_name: `revision ${v.meta.revision}`, payload: {}, related_artifact_id: null, actor: null, created_at: v.meta.published_at });
     }
@@ -287,7 +301,7 @@ function actions(dispatch, { requireCatalog, members }) {
           c.withdrawals = [];
           for (const key of c.gone) {
             if (keep.has(key) || elsewhere.has(key)) continue;
-            const listing = await listingFor(dispatch, ctx, key);
+            const listing = await P.listingFor(dispatch, ctx, key);
             if (listing && isListed(listing)) c.withdrawals.push({ key, title: listing.title, listing });
           }
         }
@@ -313,23 +327,32 @@ function actions(dispatch, { requireCatalog, members }) {
       async handler(ctx, payload = {}) {
         const limit = payload.limit == null ? 50 : Number(payload.limit);
         if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw fail(400, 'INVALID_LIMIT', 'A limit is a whole number from 1 to 100.');
-        const { artifacts = [] } = await call(dispatch, ctx, 'artifact.search', { artifact_type: LISTING, limit: 1000 });
+        const listings = (await listedCollections(dispatch, ctx)).slice(0, limit);
+        const versions = await versionsByListing(dispatch, ctx, listings.map(l => l.id));
+        const latest = new Map();
+        for (const l of listings) {
+          const found = versions.get(l.id)[0];
+          const view = found && versionView(l, found);
+          if (view?.verified) latest.set(l.id, view);
+        }
+        // A cover from the collection's own images, else its chosen cover
+        // item, else its first items: a few candidates each, all read at once.
+        const candidates = new Map();
+        for (const v of latest.values()) {
+          if (v.media.some(x => x.media_type === 'image')) continue;
+          const keys = [...new Set(v.members.map(m => m.key))];
+          const order = v.cover ? [v.cover, ...keys.filter(k => k !== v.cover)] : keys;
+          candidates.set(v.listing_id, order.slice(0, 6).map(key => v.members.find(m => m.key === key)));
+        }
+        const { shown } = await resolveMembers(dispatch, ctx, [...candidates.values()].flat());
         const results = [];
-        for (const l of artifacts.filter(a => isListed(a) && P.listingMeta(a).entry_type === 'ark').slice(0, limit)) {
-          const version = await latestVerified(dispatch, ctx, l);
-          if (!version) continue;
-          // The count from the version itself; members looked up only until
-          // one gives a cover, so a list costs a few reads per collection.
-          const keys = [...new Set(version.members.map(m => m.key))];
-          const order = version.cover ? [version.cover, ...keys.filter(k => k !== version.cover)] : keys;
-          let cover = version.media.find(x => x.media_type === 'image') || null;
-          for (const key of order) {
-            if (cover) break;
-            const entry = version.members.find(m => m.key === key);
-            const shown = await resolveMembers(dispatch, ctx, { members: [entry] });
-            cover = shown[0]?.media.find(x => x.media_type === 'image') || null;
-          }
-          results.push({ ...listingView(l), member_count: keys.length, cover });
+        for (const l of listings) {
+          const v = latest.get(l.id);
+          if (!v) continue;
+          const own = v.media.find(x => x.media_type === 'image');
+          const from = (candidates.get(l.id) || []).map(c => shown.find(s => s.key === c.key && s.revision === c.revision));
+          const cover = own || from.map(s => s?.media.find(x => x.media_type === 'image')).find(Boolean) || null;
+          results.push({ ...listingView(l), member_count: new Set(v.members.map(m => m.key)).size, cover });
         }
         return { data: { results } };
       },
@@ -341,7 +364,7 @@ function actions(dispatch, { requireCatalog, members }) {
         const listing = await requireCollection(dispatch, ctx, P.idArg(payload));
         const version = await latestVerified(dispatch, ctx, listing, revisionArg(payload));
         if (!version) throw fail(404, 'REVISION_NOT_FOUND', 'That revision is not published, or no longer verifies.');
-        const shown = await resolveMembers(dispatch, ctx, version);
+        const { shown } = await resolveMembers(dispatch, ctx, version.members);
         return { data: { listing: listingView(listing), version, cover: coverOf(version, shown), members: shown } };
       },
     },
@@ -352,8 +375,8 @@ function actions(dispatch, { requireCatalog, members }) {
         const listing = await requireCollection(dispatch, ctx, P.idArg(payload));
         const version = await latestVerified(dispatch, ctx, listing, revisionArg(payload));
         if (!version) throw fail(404, 'REVISION_NOT_FOUND', 'That revision is not published, or no longer verifies.');
-        const shown = await resolveMembers(dispatch, ctx, version);
-        return { data: { bundle: await collectionBundle(dispatch, ctx, listing, version, shown) } };
+        const { shown, versions } = await resolveMembers(dispatch, ctx, version.members);
+        return { data: { bundle: await collectionBundle(dispatch, ctx, listing, version, shown, versions) } };
       },
     },
   };
